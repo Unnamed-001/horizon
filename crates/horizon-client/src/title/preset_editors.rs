@@ -32,6 +32,9 @@ pub(super) fn editor(preset: &str) -> Option<mod_api::PresetEditor> {
 }
 
 pub(super) fn preset_label(id: &str) -> String {
+    if id == crate::save::WorldPreset::Cubic.id() {
+        return lang::get_or("generator.horizon.cubic", "Cubic Chunks");
+    }
     lang::get(&format!("generator.{}", id.replace([':', '/'], ".")))
 }
 

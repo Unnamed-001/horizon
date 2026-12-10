@@ -63,10 +63,15 @@ impl Renderer {
 
     /// A moving payload must disappear immediately, before the asynchronous remesh arrives.
     pub fn invalidate_block_entity_position(&mut self, pos: [i32; 3]) {
-        let Some(sy) = self.layout.section_index(pos[1]) else {
-            return;
+        let sy = if self.layout.is_cubic() {
+            pos[1] >> 4
+        } else {
+            let Some(sy) = self.layout.section_index(pos[1]) else {
+                return;
+            };
+            sy as i32
         };
-        let key = (pos[0] >> 4, sy as i32, pos[2] >> 4);
+        let key = (pos[0] >> 4, sy, pos[2] >> 4);
         if let Some(entries) = self.block_entities.get_mut(&key) {
             entries.retain(|(at, _)| *at != pos);
         }

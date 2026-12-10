@@ -45,14 +45,19 @@ impl Behaviours {
     ) -> BlockPos {
         let blocks = self.tag("minecraft:blocks_motion_in_heightmap");
         let top = level.world_surface(pos.x, pos.z).min(level.max_y());
-        for y in (level.min_y()..top).rev() {
+        let floor = if level.max_y().saturating_sub(level.min_y()) > 4096 {
+            level.min_y().max(top.saturating_sub(512))
+        } else {
+            level.min_y()
+        };
+        for y in (floor..top).rev() {
             let state = level.block_state(BlockPos::new(pos.x, y, pos.z));
             let fluid = self.fluid(state).kind() != FluidKind::Empty;
             if fluid || blocks.is_some_and(|t| t.contains(self.block(state))) {
                 return BlockPos::new(pos.x, y + 1, pos.z);
             }
         }
-        BlockPos::new(pos.x, level.min_y(), pos.z)
+        BlockPos::new(pos.x, floor, pos.z)
     }
     /// Answers for one `ServerLevel.tickPrecipitation` at the column of `pos`;
     /// None without live features or a biome.

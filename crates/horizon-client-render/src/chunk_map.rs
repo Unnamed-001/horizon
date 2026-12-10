@@ -625,12 +625,56 @@ impl crate::light::LightWorld for ChunkMap {
     fn section(&self, cx: i32, s: usize, cz: i32) -> Option<&Arc<crate::chunk::Section>> {
         self.get_chunk(cx, cz)
             .filter(|c| c.lit)
-            .map(|c| &c.sections[s])
+            .and_then(|c| c.sections.get(s))
     }
     fn set_section_light(&mut self, cx: i32, s: usize, cz: i32, light: crate::chunk::Light) {
         self.mutate_chunk_with((cx, cz), false, |chunk| {
-            Arc::make_mut(&mut Arc::make_mut(chunk).sections[s]).light = light;
+            if let Some(sec) = Arc::make_mut(chunk).sections.get_mut(s) {
+                Arc::make_mut(sec).light = light;
+            }
         });
+    }
+    fn section_key(&self, cx: i32, key: i32, cz: i32) -> Option<&Arc<crate::chunk::Section>> {
+        self.get_chunk(cx, cz)
+            .filter(|c| c.lit)
+            .and_then(|c| c.section_by_key(key))
+    }
+    fn set_section_light_key(&mut self, cx: i32, key: i32, cz: i32, light: crate::chunk::Light) {
+        self.mutate_chunk_with((cx, cz), false, |chunk| {
+            if let Some(sec) = Arc::make_mut(chunk).section_by_key_mut(key) {
+                Arc::make_mut(sec).light = light;
+            }
+        });
+    }
+    fn cubic_lowest_sky_source(&self, x: i32, z: i32) -> Option<i32> {
+        let col = self.get_chunk(x >> 4, z >> 4)?.cubic.as_ref()?;
+        let top = col
+            .opacity
+            .top_block_y((x & 15) as usize, (z & 15) as usize);
+        Some(if top == horizon_cubic::NO_HEIGHT {
+            col.layout.min_y()
+        } else {
+            top + 1
+        })
+    }
+    fn cubic_lowest_opaque_above(&self, x: i32, y: i32, z: i32) -> Option<i32> {
+        let col = self.get_chunk(x >> 4, z >> 4)?.cubic.as_ref()?;
+        Some(
+            col.opacity
+                .lowest_opaque_above((x & 15) as usize, (z & 15) as usize, y),
+        )
+    }
+    fn sync_cubic_opacity(&mut self, x: i32, y: i32, z: i32, opaque: bool) {
+        self.mutate_chunk_with((x >> 4, z >> 4), false, |chunk| {
+            if let Some(col) = &mut Arc::make_mut(chunk).cubic {
+                col.opacity
+                    .on_opacity_change((x & 15) as usize, y, (z & 15) as usize, u8::from(opaque));
+            }
+        });
+    }
+    fn cubic_loaded_cubes_from(&self, cx: i32, cz: i32, min_cube_y: i32) -> Option<Vec<i32>> {
+        let col = self.get_chunk(cx, cz)?.cubic.as_ref()?;
+        Some(col.cubes.range(min_cube_y..).map(|(&cy, _)| cy).collect())
     }
     fn layout(&self) -> crate::chunk::ColumnLayout {
         self.columns.layout()

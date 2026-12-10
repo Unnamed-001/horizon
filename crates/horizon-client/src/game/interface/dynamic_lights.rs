@@ -36,17 +36,14 @@ impl Game<'_> {
         &self,
         alpha: f64,
     ) -> impl Iterator<Item = (Source, Option<&str>)> {
-        let lum = self
-            .settings
-            .extras
-            .dynamic_lights
-            .then(|| self.luminance());
+        let cubic = self.world.shape.is_cubic();
+        let lum = (self.settings.extras.dynamic_lights || cubic).then(|| self.luminance());
         lum.into_iter().flat_map(move |lum| {
             let player = self.player.as_ref().filter(|p| !p.spectator).map(move |p| {
                 let feet = self
                     .previous_position
                     .lerp(p.position, self.clock.camera_fraction());
-                let (level, item) = brighter(
+                let (mut level, item) = brighter(
                     lum,
                     [
                         self.stack_in(self.selected).map(|s| &*s.item),
@@ -54,9 +51,19 @@ impl Game<'_> {
                     ],
                     p.fire_ticks > 0,
                 );
+                let is_lantern = item.is_some_and(|name| {
+                    name == "minecraft:lantern" || name.ends_with("_lantern")
+                });
+                let y_off = if cubic && is_lantern && level > 0 {
+                    // Lanterns project a directional spotlight cone from eye height in Cubic Chunks.
+                    level = level.max(13) | dynamic_light::SPOTLIGHT_BIT;
+                    1.55
+                } else {
+                    1.2
+                };
                 (
                     Source {
-                        at: DVec3::new(feet.x, feet.y + 1.2, feet.z),
+                        at: DVec3::new(feet.x, feet.y + y_off, feet.z),
                         level,
                     },
                     item,
@@ -107,7 +114,7 @@ impl Game<'_> {
     }
     /// The nearest MAX sources, without building an intermediate list or owning item names.
     pub(super) fn gather_dynamic_lights(&mut self, camera: DVec3, alpha: f64) {
-        if !self.settings.extras.dynamic_lights {
+        if !self.settings.extras.dynamic_lights && !self.world.shape.is_cubic() {
             self.dynamic_lights.clear();
             return;
         }

@@ -992,14 +992,11 @@ impl Game<'_> {
     }
     /// The highest block of a heightmap type at a column (`Level.getHeight`).
     fn heightmap_at(&self, kind: &str, x: i32, z: i32) -> i32 {
-        let top = self.world.top_y();
         let facts = self.res.facts();
-        for y in (self.world.bottom_y()..top).rev() {
+        let matches = |y: i32| -> bool {
             let state = self.world.block(x, y, z);
-            // `Heightmap.NOT_AIR` is `!state.isAir()`, so cave air and void
-            // air are skipped as well as air.
             if facts.is_air(state) {
-                continue;
+                return false;
             }
             let facts = facts.get(state);
             let blocks = facts.legacy_solid || facts.fluid != horizon_client::blocks::Fluid::None;
@@ -1009,13 +1006,32 @@ impl Game<'_> {
                 .registry
                 .state(state)
                 .is_some_and(|s| s.name.ends_with("_leaves"));
-            let found = match kind {
+            match kind {
                 "ocean_floor" => facts.legacy_solid,
                 "motion_blocking" => blocks,
                 "motion_blocking_no_leaves" => blocks && !leaves,
                 _ => true,
-            };
-            if found {
+            }
+        };
+        if self.world.shape.is_cubic() {
+            if let Some(chunk) = self.world.chunks.get(&(x >> 4, z >> 4))
+                && let Some(col) = &chunk.cubic
+            {
+                for (&cube_y, section) in col.cubes.iter().rev() {
+                    if section.blocks.uniform() == Some(self.world.air.0) {
+                        continue;
+                    }
+                    let base = cube_y << 4;
+                    if let Some(y) = (base..base + 16).rev().find(|&y| matches(y)) {
+                        return y + 1;
+                    }
+                }
+            }
+            return self.world.bottom_y();
+        }
+        let top = self.world.top_y();
+        for y in (self.world.bottom_y()..top).rev() {
+            if matches(y) {
                 return y + 1;
             }
         }

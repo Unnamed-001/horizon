@@ -179,8 +179,21 @@ impl Game<'_> {
         let permission = host.hub.guests[gi].permission;
         let won_game = matches!(packet, S::ClientCommand(ref c) if c.action == 0)
             && host.play.get(&conn).is_some_and(|p| p.won_game);
+        let cubic_ref_y = self.world.shape.is_cubic().then(|| host.hub.guests[gi].position[1]);
+        let unwrap_y = |wrapped_y: i32| -> i32 {
+            match cubic_ref_y {
+                Some(ref_y) => {
+                    let base = ref_y.floor() as i32;
+                    let delta = (wrapped_y - base + 2048).rem_euclid(4096) - 2048;
+                    base.wrapping_add(delta)
+                }
+                None => wrapped_y,
+            }
+        };
         match packet {
-            S::PlayerAction(a) => match a.action {
+            S::PlayerAction(mut a) => {
+                a.pos[1] = unwrap_y(a.pos[1]);
+                match a.action {
                 0 => {
                     let Some(host) = self.lan.as_mut() else {
                         return;
@@ -435,7 +448,8 @@ impl Game<'_> {
                 // STAB: `PiercingWeapon.attack` of a left click with a spear.
                 8 if !spectator => self.guest_jab(conn),
                 _ => {}
-            },
+                }
+            }
             // handleSetCarriedItem: a new slot stops a main-hand use.
             S::SetCarriedItem(p) => {
                 if !(0..9).contains(&p.slot) {
@@ -521,7 +535,8 @@ impl Game<'_> {
                 self.native_player_attack_cooldown_reset(player, &name);
                 self.native_player_arm_swing(player, &name, "mainhand");
             }
-            S::UseItemOn(p) => {
+            S::UseItemOn(mut p) => {
+                p.pos[1] = unwrap_y(p.pos[1]);
                 let Some(host) = self.lan.as_mut() else {
                     return;
                 };
@@ -697,14 +712,35 @@ impl Game<'_> {
                 self.lan_station_button(conn, p.container, p.button);
             }
             S::RenameItem(p) => self.lan_station_rename(conn, &p.name),
-            S::SignUpdate(p) => self.lan_sign_update(conn, p),
-            S::SetCommandBlock(p) => self.lan_set_command_block(conn, p),
+            S::SignUpdate(mut p) => {
+                p.pos[1] = unwrap_y(p.pos[1]);
+                self.lan_sign_update(conn, p);
+            }
+            S::SetCommandBlock(mut p) => {
+                p.pos[1] = unwrap_y(p.pos[1]);
+                self.lan_set_command_block(conn, p);
+            }
             S::SetCommandMinecart(p) => self.lan_set_command_minecart(conn, p),
-            S::SetStructureBlock(p) => self.lan_set_structure_block(conn, p),
-            S::TestInstanceBlockAction(p) => self.lan_test_instance_action(conn, p),
-            S::SetTestBlock(p) => self.lan_set_test_block(conn, p),
-            S::SetJigsawBlock(p) => self.lan_set_jigsaw_block(conn, p),
-            S::JigsawGenerate(p) => self.lan_jigsaw_generate(conn, p),
+            S::SetStructureBlock(mut p) => {
+                p.pos[1] = unwrap_y(p.pos[1]);
+                self.lan_set_structure_block(conn, p);
+            }
+            S::TestInstanceBlockAction(mut p) => {
+                p.pos[1] = unwrap_y(p.pos[1]);
+                self.lan_test_instance_action(conn, p);
+            }
+            S::SetTestBlock(mut p) => {
+                p.pos[1] = unwrap_y(p.pos[1]);
+                self.lan_set_test_block(conn, p);
+            }
+            S::SetJigsawBlock(mut p) => {
+                p.pos[1] = unwrap_y(p.pos[1]);
+                self.lan_set_jigsaw_block(conn, p);
+            }
+            S::JigsawGenerate(mut p) => {
+                p.pos[1] = unwrap_y(p.pos[1]);
+                self.lan_jigsaw_generate(conn, p);
+            }
             S::EditBook(p) => self.lan_edit_book(conn, p),
             S::ContainerSlotStateChanged(p) => {
                 self.lan_crafter_slot_state(conn, p.container, p.slot, p.enabled);
@@ -1024,7 +1060,8 @@ impl Game<'_> {
             }
             // handleBlockEntityTagQuery: BlockEntity.saveWithoutMetadata, or
             // null where there is no block entity.
-            S::BlockEntityTagQuery(p) if permission >= 2 => {
+            S::BlockEntityTagQuery(mut p) if permission >= 2 => {
+                p.pos[1] = unwrap_y(p.pos[1]);
                 let tag = self
                     .block_entity_tag(p.pos)
                     .unwrap_or(horizon_core::nbt::Tag::End);
@@ -1073,7 +1110,8 @@ impl Game<'_> {
             }
             // handlePickItemFromBlock: a block within the block reach plus 1, its
             // data only with infinite materials.
-            S::PickItemFromBlock(p) => {
+            S::PickItemFromBlock(mut p) => {
+                p.pos[1] = unwrap_y(p.pos[1]);
                 self.guest_pick_item(conn, false, p.pos, 0, |g| {
                     // handlePickItemFromBlock: within reach and loaded.
                     if !g.world.loaded(p.pos[0], p.pos[2]) {

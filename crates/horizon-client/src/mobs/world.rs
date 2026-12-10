@@ -181,9 +181,9 @@ impl<'b> RaycastBlockCache<'b> {
         };
 
         match chunk {
-            Some(c) => match c.section_index(y) {
-                Some(s) => {
-                    let sec = c.sections[s].as_ref();
+            Some(c) => match c.section_key_for_y(y).and_then(|k| c.section_by_key(k)) {
+                Some(sec) => {
+                    let sec = sec.as_ref();
                     self.section = Some(sec);
                     self.section_uniform_air = sec.is_uniform(world.air.0);
                     if self.section_uniform_air {
@@ -267,14 +267,10 @@ impl MobWorld<'_> {
     }
     /// `Heightmap.Types.MOTION_BLOCKING`: above the highest blocking block.
     pub fn motion_blocking_height(&self, x: i32, z: i32) -> i32 {
-        let top = self.world.top_y();
-        (self.world.bottom_y()..top)
-            .rev()
-            .find(|&y| {
-                let f = self.facts.get(self.world.block(x, y, z));
-                f.full_collision || f.fluid != crate::blocks::Fluid::None
-            })
-            .map_or(self.world.bottom_y(), |y| y + 1)
+        self.world.motion_blocking(x, z, |s| {
+            let f = self.facts.get(s);
+            f.full_collision || f.fluid != crate::blocks::Fluid::None
+        })
     }
     /// BlockState.isSolid (the legacy solid flag).
     pub fn solid(&self, x: i32, y: i32, z: i32) -> bool {
@@ -1237,6 +1233,22 @@ mod missing_data_report_tests {
         );
         assert!(stderr.contains("skipped tests=1"), "{stderr}");
         assert!(stderr.contains(test), "{stderr}");
+    }
+
+    #[test]
+    fn cubic_raycast_block_cache_reads_at_floating_island_and_negative_y() {
+        use super::{BlockStateId, RaycastBlockCache};
+        let mut world = crate::world::World::new(BlockStateId(0), 0);
+        world.shape = crate::chunk::LevelShape::CUBIC_OVERWORLD;
+        let mut chunk = crate::chunk::Chunk::empty_cubic(0, 0);
+        chunk.set(2, 1056, 3, 42);
+        chunk.set(4, -50_000, 5, 77);
+        world.chunks.insert((0, 0), std::sync::Arc::new(chunk));
+
+        let mut cache = RaycastBlockCache::new();
+        assert_eq!(cache.block(&world, 2, 1056, 3), BlockStateId(42));
+        assert_eq!(cache.block(&world, 2, 1072, 3), BlockStateId(0));
+        assert_eq!(cache.block(&world, 4, -50_000, 5), BlockStateId(77));
     }
 }
 

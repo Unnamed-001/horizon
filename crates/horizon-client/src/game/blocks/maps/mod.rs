@@ -1599,7 +1599,17 @@ impl Game<'_> {
                         for dz in 0..scale {
                             let (x, z) = (min_x + dx, min_z + dz);
                             let mut y = self.world_surface(x, z);
-                            let min_y = self.world.bottom_y();
+                            let min_y = if self.world.shape.is_cubic() {
+                                self.world
+                                    .chunks
+                                    .get(&(x >> 4, z >> 4))
+                                    .and_then(|c| c.cubic.as_ref())
+                                    .and_then(|col| col.cubes.keys().next().copied())
+                                    .map(|cy| cy << 4)
+                                    .unwrap_or_else(|| y.saturating_sub(256))
+                            } else {
+                                self.world.bottom_y()
+                            };
                             let mut color;
                             if y <= min_y {
                                 color = 11;

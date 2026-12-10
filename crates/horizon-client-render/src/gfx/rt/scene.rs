@@ -1643,9 +1643,9 @@ fn scene_space(camera: DVec3, anchor: (i32, i32), reach: i32) -> ([f32; 3], f32)
 /// Where section `key` sits relative to the corner of chunk column `anchor`.
 fn instance_origin(key: SectionKey, min_y: i32, anchor: (i32, i32)) -> [f32; 3] {
     [
-        ((key.0 - anchor.0) * 16) as f32,
-        (min_y + key.1 * 16) as f32,
-        ((key.2 - anchor.1) * 16) as f32,
+        ((i64::from(key.0) - i64::from(anchor.0)) * 16) as f32,
+        (i64::from(min_y) + i64::from(key.1) * 16) as f32,
+        ((i64::from(key.2) - i64::from(anchor.1)) * 16) as f32,
     ]
 }
 

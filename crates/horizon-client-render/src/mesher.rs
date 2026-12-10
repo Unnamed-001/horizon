@@ -1681,13 +1681,13 @@ impl Padded {
         self.blocks.resize(P * P * P, 0);
         self.light.resize(P * P * P, 0);
         let (blocks, light) = (&mut self.blocks, &mut self.light);
-        let base_y = region[1][1].map_or(MIN_Y, Chunk::min_y) + sy * 16;
+        let base_y = region[1][1].map_or(MIN_Y, |c| c.section_base_y(sy));
         // The section itself is unpacked in one pass and copied row by row;
         // the border cells of the neighbouring sections are read in runs, from
         // sections found once per layer.
         let center = region[1][1];
-        if let Some(c) = center {
-            c.sections[sy as usize].unpack(own);
+        if let Some(sec) = center.and_then(|c| c.section_by_key(sy)) {
+            sec.unpack(own);
         } else {
             own.fill(0);
         }
@@ -2525,8 +2525,10 @@ impl Mesher<'_> {
     ) -> SectionMesh {
         out.clear();
         let center = region[1][1].expect("centre chunk");
-        let section: &crate::chunk::Section = &center.sections[sy as usize];
-        let base_y = center.min_y() + sy * 16;
+        let Some(section) = center.section_by_key(sy) else {
+            return out;
+        };
+        let base_y = center.section_base_y(sy);
         if section.is_uniform(0) {
             if !self.tables.section_geometry.is_empty() {
                 let mut tints = Tints::take_from(

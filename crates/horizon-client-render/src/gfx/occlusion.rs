@@ -1159,6 +1159,9 @@ impl Occlusion {
         }
     }
     pub fn set(&mut self, key: SectionKey, vis: u64) {
+        if self.columns.sections <= 0 {
+            return;
+        }
         if self.columns.set(key, vis) {
             self.changed(key, vis);
         }
@@ -1301,6 +1304,10 @@ impl Occlusion {
     /// and start a search when sections changed or the camera moved to
     /// another section. Never waits for the worker.
     pub fn update(&mut self, camera: DVec3, radius: i32) {
+        if self.columns.sections <= 0 {
+            self.graph = None;
+            return;
+        }
         let from = self.columns.section_of(camera);
         self.collect(false);
         self.propagate_changes(camera);

@@ -340,9 +340,22 @@ fn dynamic_block_light(pos: vec3<f32>) -> f32 {
     var level = 0.0;
     for (var i = 0u; i < count; i++) {
         let l = globals.dynamic_lights[i];
-        level = max(level, l.w - distance(pos, l.xyz));
+        if l.w < 0.0 {
+            // Directional lantern spotlight cone along the camera's forward look axis.
+            let power = -l.w;
+            let to_p = pos - l.xyz;
+            let dist = length(to_p);
+            let look = normalize((globals.inverse_view * vec4(0.0, 0.0, -1.0, 0.0)).xyz);
+            let dir = to_p / max(dist, 0.001);
+            let cone = smoothstep(0.80, 0.96, dot(dir, look));
+            let beam = max(0.0, power * (1.0 - dist / (power * 1.9))) * cone;
+            let halo = max(0.0, (power * 0.45) - dist * 1.1);
+            level = max(level, max(beam, halo));
+        } else {
+            level = max(level, l.w - distance(pos, l.xyz));
+        }
     }
-    return level * 16.0;
+    return min(level, 15.0) * 16.0;
 }
 fn native_colored_light(pos: vec3<f32>) -> vec3<f32> {
     var rgb = vec3(0.0);

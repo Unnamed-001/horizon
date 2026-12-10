@@ -17,6 +17,8 @@
 //! `take_changed`).
 use crate::chunk::{Chunk, Section};
 use crate::fast_hash::FxHashMap;
+use horizon_cubic::ServerHeightMap;
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, Weak};
 
 /// Columns offered and not taken yet before the dead ones are swept.
@@ -57,6 +59,103 @@ pub fn take_changed() -> Vec<Arc<Chunk>> {
             .map(|c| c.into_values().collect())
             .unwrap_or_default(),
         Err(_) => Vec::new(),
+    }
+}
+
+struct CubicOffer {
+    cubes: BTreeMap<i32, Arc<Section>>,
+    opacity: ServerHeightMap,
+}
+
+static CUBIC_OFFERED: Mutex<Option<FxHashMap<(i32, i32), CubicOffer>>> = Mutex::new(None);
+
+/// Incremental 3D cubic chunk delta pushed from the integrated server to the local client window.
+pub enum CubicDelta {
+    Cube {
+        x: i32,
+        y: i32,
+        z: i32,
+        section: Arc<Section>,
+    },
+    UnloadCube {
+        x: i32,
+        y: i32,
+        z: i32,
+    },
+    ColumnOpacity {
+        x: i32,
+        z: i32,
+        opacity: ServerHeightMap,
+    },
+}
+
+static CUBIC_DELTAS: Mutex<Vec<CubicDelta>> = Mutex::new(Vec::new());
+
+/// The integrated server offers a cubic column's sparse `Arc<Section>` cubes and heightmap
+/// to its own singleplayer window (zero-copy `Arc` sharing).
+pub fn offer_cubic(chunk: &Chunk) {
+    let Some(col) = &chunk.cubic else {
+        return;
+    };
+    let Ok(mut offered) = CUBIC_OFFERED.lock() else {
+        return;
+    };
+    let offered = offered.get_or_insert_with(Default::default);
+    if offered.len() >= SWEEP {
+        offered.clear();
+    }
+    offered.insert(
+        (chunk.x, chunk.z),
+        CubicOffer {
+            cubes: col.cubes.clone(),
+            opacity: col.opacity.clone(),
+        },
+    );
+}
+
+/// The singleplayer window takes an offered cubic column when its stub chunk packet arrives.
+pub fn take_cubic(x: i32, z: i32) -> Option<Chunk> {
+    let offer = match CUBIC_OFFERED.lock() {
+        Ok(mut offered) => offered.as_mut().and_then(|o| o.remove(&(x, z))),
+        Err(_) => None,
+    }?;
+    let mut chunk = Chunk::empty_cubic(x, z);
+    if let Some(col) = &mut chunk.cubic {
+        col.cubes = offer.cubes;
+        col.opacity = offer.opacity;
+    }
+    chunk.lit = true;
+    chunk.light_loaded = true;
+    Some(chunk)
+}
+
+/// Push incremental 3D cube loads, edits, light updates, or vertical unloads from the
+/// integrated server to the local singleplayer client window.
+pub fn push_cubic_deltas(deltas: impl IntoIterator<Item = CubicDelta>) {
+    if let Ok(mut queue) = CUBIC_DELTAS.lock() {
+        queue.extend(deltas);
+        if queue.len() > 65_536 {
+            let drain = queue.len() - 65_536;
+            queue.drain(..drain);
+        }
+    }
+}
+
+/// Drain all pending 3D cubic deltas on the singleplayer client render thread.
+pub fn take_cubic_deltas() -> Vec<CubicDelta> {
+    match CUBIC_DELTAS.lock() {
+        Ok(mut queue) => std::mem::take(&mut *queue),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Clear any stale cubic handoff buffers when leaving or opening a world.
+pub fn clear_cubic() {
+    if let Ok(mut offered) = CUBIC_OFFERED.lock() {
+        *offered = None;
+    }
+    if let Ok(mut queue) = CUBIC_DELTAS.lock() {
+        queue.clear();
     }
 }
 

@@ -1833,6 +1833,7 @@ dependencies = [
  "horizon-command",
  "horizon-core",
  "horizon-cosmetics",
+ "horizon-cubic",
  "horizon-dualsense",
  "horizon-engine-slots",
  "horizon-friends",
@@ -1944,6 +1945,7 @@ dependencies = [
  "horizon-client-render",
  "horizon-command",
  "horizon-core",
+ "horizon-cubic",
  "horizon-engine-slots",
  "horizon-game-discovery",
  "horizon-guest-stack",
@@ -2017,6 +2019,7 @@ dependencies = [
  "horizon-client-input",
  "horizon-command",
  "horizon-core",
+ "horizon-cubic",
  "horizon-engine-slots",
  "horizon-guest-stack",
  "horizon-hdr",
@@ -2094,6 +2097,13 @@ dependencies = [
  "serde",
  "serde_json",
  "ureq",
+]
+
+[[package]]
+name = "horizon-cubic"
+version = "0.1.0"
+dependencies = [
+ "horizon-core",
 ]
 
 [[package]]
@@ -2848,6 +2858,7 @@ dependencies = [
  "flate2",
  "horizon-assets",
  "horizon-core",
+ "horizon-cubic",
  "horizon-threads",
  "indexmap",
  "libm",

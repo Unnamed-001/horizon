@@ -233,6 +233,22 @@ fn loaded_chunk_height(
         _ => return top,
     };
     let bottom = chunk.min_y();
+    if let Some(col) = &chunk.cubic {
+        let lx = x & 15;
+        let lz = z & 15;
+        let top_cube = (top - 1) >> 4;
+        for (&cube_y, section) in col.cubes.range(..=top_cube).rev() {
+            let base = cube_y << 4;
+            let hi = (top - 1).min(base + 15);
+            for y in (base..=hi).rev() {
+                let s = section.get(horizon_client::chunk::index(lx, y, lz));
+                if counts(kind, BlockStateId(s)) {
+                    return y + 1;
+                }
+            }
+        }
+        return bottom;
+    }
     let mut y = top;
     while y > bottom && !counts(kind, chunk.block(x & 15, y - 1, z & 15)) {
         y -= 1;

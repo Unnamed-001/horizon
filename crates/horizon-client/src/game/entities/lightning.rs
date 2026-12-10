@@ -214,7 +214,7 @@ impl Game<'_> {
                 let Some(chunk) = self.world.chunks.get(&(cx, cz)) else {
                     continue;
                 };
-                for (i, section) in chunk.sections.iter().enumerate() {
+                let mut scan = |base_y: i32, section: &horizon_client::chunk::Section| {
                     let mut rod = |state: u32| {
                         *is_rod.entry(state).or_insert_with(|| {
                             facts
@@ -224,9 +224,8 @@ impl Game<'_> {
                         })
                     };
                     if !section.blocks.maybe_has(&mut rod) {
-                        continue;
+                        return;
                     }
-                    let base_y = self.world.bottom_y() + 16 * i as i32;
                     for j in 0..4096 {
                         if !rod(section.get(j)) {
                             continue;
@@ -247,6 +246,15 @@ impl Game<'_> {
                         if p[1] == surface - 1 {
                             best = Some((d, p));
                         }
+                    }
+                };
+                if let Some(col) = &chunk.cubic {
+                    for (&cy, section) in &col.cubes {
+                        scan(cy << 4, section);
+                    }
+                } else {
+                    for (i, section) in chunk.sections.iter().enumerate() {
+                        scan(self.world.bottom_y() + 16 * i as i32, section);
                     }
                 }
             }

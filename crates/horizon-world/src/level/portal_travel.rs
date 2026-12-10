@@ -491,7 +491,15 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             Direction::South
         };
         let (min_y, max_y) = (self.level.min_y(), self.level.max_y() - 1);
-        let max_placeable = max_y.min(min_y + logical_height - 1);
+        let max_placeable = max_y.min(min_y.saturating_add(logical_height).saturating_sub(1));
+        let (scan_min_y, scan_max_y) = if max_y.saturating_sub(min_y) > 4096 {
+            (
+                min_y.max(origin.y.saturating_sub(128)),
+                max_placeable.min(origin.y.saturating_add(128)),
+            )
+        } else {
+            (min_y, max_placeable)
+        };
         let distance = |a: BlockPos, b: BlockPos| {
             let (dx, dy, dz) = (
                 f64::from(a.x) - f64::from(b.x),
@@ -504,17 +512,17 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         let mut partial: Option<(f64, BlockPos)> = None;
         for column in spiral_around(origin, 16, Direction::East, Direction::South) {
             let top = self.b.motion_blocking_top(&*self.level, column).y;
-            let height = max_placeable.min(top);
+            let height = scan_max_y.min(top);
             if !border.contains_block(column) || !border.contains_block(step(column, direction, 1))
             {
                 continue;
             }
             let mut y = height;
-            while y >= min_y {
+            while y >= scan_min_y {
                 let at = BlockPos::new(column.x, y, column.z);
                 if self.portal_can_replace(at) {
                     let first_empty = y;
-                    while y > min_y
+                    while y > scan_min_y
                         && self.portal_can_replace(BlockPos::new(column.x, y - 1, column.z))
                     {
                         y -= 1;

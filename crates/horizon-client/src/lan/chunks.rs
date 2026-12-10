@@ -1132,6 +1132,15 @@ impl ChunkEncoder {
     /// which the level's own sections go on the wire.
     pub fn set_dimension(&mut self, shape: LevelShape) {
         let column = shape.column();
+        if column.is_cubic() {
+            // Cubic worlds sync sparse 3D cubes via `lan::handoff` in singleplayer
+            // rather than serializing 67M vanilla wire sections.
+            self.column = column;
+            self.sections = 0..0;
+            self.sky = shape.sky_light;
+            self.heights.get_mut().unwrap().clear();
+            return;
+        }
         let lo = usize::try_from((shape.min_y - column.min_y()) >> 4).unwrap_or(0);
         let n = usize::try_from(shape.height >> 4).unwrap_or(0);
         self.column = column;
@@ -1236,6 +1245,9 @@ impl ChunkEncoder {
     /// The chunk column with its light and block entities.
     /// The non-air sections of a column as bits (LevelChunkSection.hasOnlyAir).
     pub(super) fn occupied(&self, chunk: &Chunk) -> SectionMask {
+        if self.column.is_cubic() || chunk.is_cubic() {
+            return SectionMask::EMPTY;
+        }
         occupied(&self.coder, &self.cache, &self.sections, chunk)
     }
 
@@ -1440,6 +1452,9 @@ impl ChunkEncoder {
     /// distinct sections not cached yet; none when there is too little to wake the
     /// warm-up threads for.
     fn job(&self, columns: &[&Chunk]) -> Option<Warm> {
+        if self.column.is_cubic() || self.sections.is_empty() {
+            return None;
+        }
         let stale: Vec<((i32, i32), Vec<Arc<Section>>)> = match &self.tables {
             Some(_) => {
                 let heights = self.heights.lock().unwrap();
@@ -1529,6 +1544,21 @@ impl ChunkEncoder {
         around: SectionMask,
         view: Option<&TerrainWires>,
     ) -> Prepared {
+        if self.column.is_cubic() || chunk.is_cubic() {
+            let mut tags = Writer::new();
+            let empty_entities: Vec<BlockEntityInfo> = Vec::new();
+            List::<BlockEntityInfo>::write(&empty_entities, &mut tags);
+            return Prepared {
+                x: chunk.x,
+                z: chunk.z,
+                heightmaps: ColumnHeightmaps::default(),
+                wires: Vec::new(),
+                tags: tags.data,
+                sections: Vec::new(),
+                around: SectionMask::EMPTY,
+                sky: self.sky,
+            };
+        }
         let (wires, entities) = self.blocks(chunk, block_entities, view);
         let heightmaps = self.heightmaps_of(chunk);
         // Before the light: their tags' size is only known once written.
@@ -1595,6 +1625,16 @@ impl ChunkEncoder {
     /// last block went (light dimming around a removed block) is sent too:
     /// a client not tracking the block would otherwise keep its old light.
     pub fn light_update(&self, chunk: &Chunk, changed: SectionMask) -> Vec<u8> {
+        if self.column.is_cubic() || chunk.is_cubic() {
+            return horizon_protocol::packets::play::Clientbound::LightUpdate(
+                horizon_protocol::packets::play::LightUpdate {
+                    x: chunk.x,
+                    z: chunk.z,
+                    light: light_data_of(&[], self.sky),
+                },
+            )
+            .encode();
+        }
         let first = self.sections.start;
         // Light section b holds the column's section first + b - 1.
         let lights: Vec<(usize, SectionLight)> = (1..=self.sections.len())
@@ -1648,6 +1688,9 @@ impl ChunkEncoder {
     }
 
     fn heightmaps_of(&self, chunk: &Chunk) -> ColumnHeightmaps {
+        if self.column.is_cubic() || chunk.is_cubic() {
+            return ColumnHeightmaps::default();
+        }
         self.tables
             .as_ref()
             .map(|t| self.heightmaps(chunk, t))
@@ -1662,6 +1705,38 @@ impl ChunkEncoder {
         block_entities: &HashMap<(i32, i32, i32), BlockEntity>,
         view: Option<&TerrainWires>,
     ) -> (Vec<Arc<[u8]>>, Vec<BlockEntityInfo>) {
+        if self.column.is_cubic() || chunk.is_cubic() {
+            let mut entity_infos = Vec::new();
+            for (&pos @ (wx, y, wz), entity) in block_entities {
+                if (wx >> 4, wz >> 4) != (chunk.x, chunk.z) {
+                    continue;
+                }
+                let Ok(y16) = i16::try_from(y) else {
+                    continue;
+                };
+                let state = chunk.get(wx & 15, y, wz & 15);
+                let Some(kind) = self.entity_type(state) else {
+                    continue;
+                };
+                if !self.entity_matches(state, Some(entity)) {
+                    continue;
+                }
+                let x = wx & 15;
+                let z = wz & 15;
+                entity_infos.push(BlockEntityInfo {
+                    packed_xz: ((x << 4) | z) as i8,
+                    y: y16,
+                    kind,
+                    tag: self
+                        .update_tag(pos, state, entity)
+                        .or_else(|| pot_tag(chunk, pos))
+                        .filter(|t| !matches!(t, Tag::Compound(c) if c.is_empty()))
+                        .unwrap_or(Tag::End),
+                });
+            }
+            Self::order_chunk_entities(chunk, &mut entity_infos);
+            return (Vec::new(), entity_infos);
+        }
         let mut wires = Vec::with_capacity(self.sections.len());
         let mut entity_infos = Vec::new();
         for (i, s) in chunk

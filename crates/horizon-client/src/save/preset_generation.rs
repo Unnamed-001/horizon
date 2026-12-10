@@ -199,6 +199,14 @@ pub(crate) fn new_world_gen_settings(
                 Tag::compound([("type", string("minecraft:debug"))]),
             ),
         ]),
+        // 3D Cubic Chunks overworld (`horizon:cubic`).
+        WorldPreset::Cubic => Tag::compound([
+            ("type", string("minecraft:overworld")),
+            (
+                "generator",
+                Tag::compound([("type", string("horizon:cubic"))]),
+            ),
+        ]),
     };
     Tag::compound([
         ("seed", Tag::Long(seed)),

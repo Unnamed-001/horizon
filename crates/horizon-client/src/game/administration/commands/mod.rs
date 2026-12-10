@@ -1594,6 +1594,15 @@ impl Game<'_> {
                 // its pending arrival (whose chunks lose their tickets) is abandoned.
                 if let Some(conn) = self.lan_acting {
                     self.hold_for_chunks(conn, v);
+                } else if self.world.shape.is_cubic() {
+                    let cx = (v.x.floor() as i32) >> 4;
+                    let cy = (v.y.floor() as i32) >> 4;
+                    let cz = (v.z.floor() as i32) >> 4;
+                    self.streaming.center = (cx, cz);
+                    self.streaming.center_y = cy;
+                    self.streaming
+                        .prime_cubic_area(&mut self.world, (cx, cz), cy, 2, 3);
+                    self.flush_cubic_handoff();
                 }
                 let from = self
                     .player
@@ -3642,7 +3651,7 @@ impl Game<'_> {
                 let Some(chunk) = self.world.chunks.get(&(cx, cz)) else {
                     continue;
                 };
-                for (i, section) in chunk.sections.iter().enumerate() {
+                let mut scan = |base_y: i32, section: &horizon_client::chunk::Section| {
                     let mut wanted_state = |state: u32| {
                         cache
                             .entry(state)
@@ -3653,9 +3662,8 @@ impl Game<'_> {
                             .is_some()
                     };
                     if !section.blocks.maybe_has(&mut wanted_state) {
-                        continue;
+                        return;
                     }
-                    let base_y = self.world.bottom_y() + 16 * i as i32;
                     for j in 0..4096 {
                         let state = section.get(j);
                         let Some(kind) = cache.get(&state).copied().flatten() else {
@@ -3673,6 +3681,15 @@ impl Game<'_> {
                         if d <= i64::from(RANGE * RANGE) && best.is_none_or(|(b, _, _)| d < b) {
                             best = Some((d, p, kind));
                         }
+                    }
+                };
+                if let Some(col) = &chunk.cubic {
+                    for (&cy, section) in &col.cubes {
+                        scan(cy << 4, section);
+                    }
+                } else {
+                    for (i, section) in chunk.sections.iter().enumerate() {
+                        scan(self.world.bottom_y() + 16 * i as i32, section);
                     }
                 }
             }

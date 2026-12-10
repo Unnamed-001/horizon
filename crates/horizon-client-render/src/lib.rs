@@ -40,6 +40,7 @@ pub mod containers;
 pub mod controller_ui;
 pub mod core_shader;
 pub mod crash;
+pub mod cubic_world;
 pub mod custom_sky;
 pub mod datapack;
 pub mod dynamic_light;

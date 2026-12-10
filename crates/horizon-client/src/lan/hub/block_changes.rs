@@ -153,6 +153,25 @@ impl Hub {
             self.encoder.warm(&columns);
             for chunk in columns {
                 let key = (chunk.x, chunk.z);
+                if chunk.is_cubic()
+                    && let Some(col) = &chunk.cubic
+                {
+                    let mut deltas = Vec::with_capacity(col.cubes.len() + 1);
+                    deltas.push(crate::lan::handoff::CubicDelta::ColumnOpacity {
+                        x: chunk.x,
+                        z: chunk.z,
+                        opacity: col.opacity.clone(),
+                    });
+                    for (&cy, sec) in &col.cubes {
+                        deltas.push(crate::lan::handoff::CubicDelta::Cube {
+                            x: chunk.x,
+                            y: cy,
+                            z: chunk.z,
+                            section: Arc::clone(sec),
+                        });
+                    }
+                    crate::lan::handoff::push_cubic_deltas(deltas);
+                }
                 if let Some(far) = self.far.as_mut() {
                     far.changed(key.0, key.1);
                 }
@@ -265,6 +284,21 @@ impl Hub {
                 continue;
             }
             let section = [sx, sy, sz];
+            if world.shape.is_cubic()
+                && let Some(chunk) = world.chunks.get(&(sx, sz))
+                && let Some(col) = &chunk.cubic
+            {
+                // Only sync the column opacity index via handoff; individual block state
+                // changes flow through `BlockUpdate` / `SectionBlocksUpdate` in protocol
+                // order so they never overwrite client predictions or `BlockEvent` pistons.
+                crate::lan::handoff::push_cubic_deltas(vec![
+                    crate::lan::handoff::CubicDelta::ColumnOpacity {
+                        x: sx,
+                        z: sz,
+                        opacity: col.opacity.clone(),
+                    },
+                ]);
+            }
             let state_at = |(x, y, z)| world.block(x, y, z).0;
             let ordinary = self.ordinary_terrain_holders(&holders, has_views);
             if !ordinary.is_empty() && !positions.is_empty() {

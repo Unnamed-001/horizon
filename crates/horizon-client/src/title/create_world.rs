@@ -71,12 +71,13 @@ pub struct WorldOptions {
 }
 impl crate::save::WorldPreset {
     /// `WorldPresetTags.EXTENDED`: the list the button cycles while Alt is held.
-    pub const EXTENDED: [Self; 6] = [
+    pub const EXTENDED: [Self; 7] = [
         Self::Normal,
         Self::Flat,
         Self::LargeBiomes,
         Self::Amplified,
         Self::SingleBiomeSurface,
+        Self::Cubic,
         Self::Debug,
     ];
     /// `CycleButton.cycleValue`: the preset `step` places on in the Alt

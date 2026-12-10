@@ -52,7 +52,7 @@ impl ExactSizeIterator for Sections {}
 
 struct Cached {
     chunk: Weak<Chunk>,
-    /// The section each bit of `sections` was read from.
+    /// The section each bit of `sections` was read from (finite columns).
     read: Vec<Weak<Section>>,
     sections: Sections,
     /// Each ticking section's [`RandomTickMask`], built at its first draw
@@ -60,6 +60,10 @@ struct Cached {
     /// tick thread hands one out per ticking section per tick, and an atomic
     /// count on a mask out of cache stalled the whole random tick loop.
     masks: Vec<Option<Rc<RandomTickMask>>>,
+    /// Sparse 3D cubic tracking keyed by absolute `cube_y` (`block_y >> 4`).
+    cubic_read: std::collections::BTreeMap<i32, Weak<Section>>,
+    cubic_ticking: std::collections::BTreeSet<i32>,
+    cubic_masks: std::collections::BTreeMap<i32, Option<Rc<RandomTickMask>>>,
 }
 /// Vanilla keeps a count of randomly ticking blocks and fluids per section,
 /// updated by every `setBlockState`, and ticks the sections where it is above
@@ -104,12 +108,37 @@ impl RandomTickSections {
         key: (i32, i32),
         chunk: &Arc<Chunk>,
         facts: &BlockFacts,
+        candidate: impl FnMut(u32) -> bool,
+        from_y: i32,
+    ) -> Option<(i32, Rc<RandomTickMask>)> {
+        self.next_masked_with(
+            key,
+            chunk,
+            |id| facts.get(BlockStateId(id)).random_ticks,
+            candidate,
+            from_y,
+        )
+    }
+    fn next_masked_with(
+        &mut self,
+        key: (i32, i32),
+        chunk: &Arc<Chunk>,
+        mut random: impl FnMut(u32) -> bool,
         mut candidate: impl FnMut(u32) -> bool,
         from_y: i32,
     ) -> Option<(i32, Rc<RandomTickMask>)> {
-        let cached = Self::refresh(&mut self.chunks, key, chunk, &mut |id| {
-            facts.get(BlockStateId(id)).random_ticks
-        });
+        let cached = Self::refresh(&mut self.chunks, key, chunk, &mut random);
+        if let Some(col) = &chunk.cubic {
+            let from_cy = from_y >> 4;
+            let &cy = cached.cubic_ticking.range(from_cy..).next()?;
+            let section = col.cubes.get(&cy)?;
+            let mask = cached
+                .cubic_masks
+                .entry(cy)
+                .or_insert(None)
+                .get_or_insert_with(|| Rc::new(Self::candidate_mask(section, &mut candidate)));
+            return Some((cy << 4, mask.clone()));
+        }
         let y = cached.sections.from(from_y)?;
         let index = ((y - cached.sections.base) >> 4) as usize;
         let mask = cached.masks[index].get_or_insert_with(|| {
@@ -129,7 +158,12 @@ impl RandomTickSections {
         facts: &BlockFacts,
         candidate: &(impl Fn(u32) -> bool + Sync),
     ) {
-        let mut todo: Vec<((i32, i32), usize, Arc<Chunk>)> = Vec::new();
+        #[derive(Clone, Copy)]
+        enum Target {
+            Finite(usize),
+            Cubic(i32),
+        }
+        let mut todo: Vec<((i32, i32), Target, Arc<Chunk>)> = Vec::new();
         for &key in keys {
             let Some(chunk) = chunk_of(key) else {
                 continue;
@@ -137,21 +171,38 @@ impl RandomTickSections {
             let cached = Self::refresh(&mut self.chunks, key, &chunk, &mut |id| {
                 facts.get(BlockStateId(id)).random_ticks
             });
-            for i in cached.sections.mask.iter() {
-                if cached.masks.get(i).is_some_and(Option::is_none) {
-                    todo.push((key, i, Arc::clone(&chunk)));
+            if chunk.is_cubic() {
+                for &cy in &cached.cubic_ticking {
+                    if cached.cubic_masks.get(&cy).is_none_or(Option::is_none) {
+                        todo.push((key, Target::Cubic(cy), Arc::clone(&chunk)));
+                    }
+                }
+            } else {
+                for i in cached.sections.mask.iter() {
+                    if cached.masks.get(i).is_some_and(Option::is_none) {
+                        todo.push((key, Target::Finite(i), Arc::clone(&chunk)));
+                    }
                 }
             }
         }
         let masks = crate::parallel::par_map(&todo, 128, |part, out| {
-            out.extend(
-                (part.iter())
-                    .map(|(_, i, chunk)| Self::candidate_mask(&chunk.sections[*i], candidate)),
-            );
+            out.extend(part.iter().map(|(_, target, chunk)| match *target {
+                Target::Finite(i) => Self::candidate_mask(&chunk.sections[i], candidate),
+                Target::Cubic(cy) => chunk
+                    .section_by_key(cy)
+                    .map_or(RandomTickMask([0; 64]), |sec| {
+                        Self::candidate_mask(sec, candidate)
+                    }),
+            }));
         });
-        for ((key, i, _), mask) in todo.into_iter().zip(masks) {
+        for ((key, target, _), mask) in todo.into_iter().zip(masks) {
             if let Some(cached) = self.chunks.get_mut(&key) {
-                cached.masks[i] = Some(Rc::new(mask));
+                match target {
+                    Target::Finite(i) => cached.masks[i] = Some(Rc::new(mask)),
+                    Target::Cubic(cy) => {
+                        cached.cubic_masks.insert(cy, Some(Rc::new(mask)));
+                    }
+                }
             }
         }
     }
@@ -188,8 +239,48 @@ impl RandomTickSections {
             read: Vec::new(),
             sections: Sections::default(),
             masks: Vec::new(),
+            cubic_read: std::collections::BTreeMap::new(),
+            cubic_ticking: std::collections::BTreeSet::new(),
+            cubic_masks: std::collections::BTreeMap::new(),
         });
         if cached.chunk.as_ptr() != Arc::as_ptr(chunk) {
+            if let Some(col) = &chunk.cubic {
+                if !cached.read.is_empty() {
+                    cached.read.clear();
+                    cached.masks.clear();
+                    cached.sections = Sections::default();
+                }
+                cached.cubic_read.retain(|cy, _| col.cubes.contains_key(cy));
+                cached
+                    .cubic_ticking
+                    .retain(|cy| col.cubes.contains_key(cy));
+                cached
+                    .cubic_masks
+                    .retain(|cy, _| col.cubes.contains_key(cy));
+                for (&cy, section) in &col.cubes {
+                    if cached
+                        .cubic_read
+                        .get(&cy)
+                        .is_some_and(|w| w.as_ptr() == Arc::as_ptr(section))
+                    {
+                        continue;
+                    }
+                    cached.cubic_masks.insert(cy, None);
+                    if section.blocks.has(&mut *random) {
+                        cached.cubic_ticking.insert(cy);
+                    } else {
+                        cached.cubic_ticking.remove(&cy);
+                    }
+                    cached.cubic_read.insert(cy, Arc::downgrade(section));
+                }
+                cached.chunk = Arc::downgrade(chunk);
+                return cached;
+            }
+            if !cached.cubic_read.is_empty() {
+                cached.cubic_read.clear();
+                cached.cubic_ticking.clear();
+                cached.cubic_masks.clear();
+            }
             if cached.read.len() != chunk.sections.len() || cached.sections.base != chunk.min_y() {
                 cached.read = chunk.sections.iter().map(|_| Weak::new()).collect();
                 cached.masks = vec![None; chunk.sections.len()];
@@ -739,5 +830,53 @@ mod tick_parity {
                 assert_eq!(s.blocks, t.blocks);
             }
         }
+    }
+
+    #[test]
+    fn cubic_chunk_random_ticks_at_arbitrary_y() {
+        use horizon_core::position::BlockPos;
+        let is_random = |id: u32| id == 1 || id == 2;
+
+        let mut cache = RandomTickSections::default();
+        let mut chunk = Arc::new(Chunk::empty_cubic(0, 0));
+        Arc::make_mut(&mut chunk).set(3, -50_000, 4, 1);
+        Arc::make_mut(&mut chunk).set(5, 300, 6, 2);
+        Arc::make_mut(&mut chunk).set(7, 50_000, 8, 1);
+
+        let low = (-50_000i32 >> 4) << 4;
+        let mid = (300i32 >> 4) << 4;
+        let high = (50_000i32 >> 4) << 4;
+
+        let (y1, m1) = cache
+            .next_masked_with((0, 0), &chunk, is_random, is_random, i32::MIN >> 4)
+            .expect("low cubic section must random tick");
+        assert_eq!(y1, low);
+        assert!(m1.may_tick(BlockPos::new(3, -50_000, 4)));
+
+        let (y2, m2) = cache
+            .next_masked_with((0, 0), &chunk, is_random, is_random, y1 + 16)
+            .expect("mid cubic section (>256) must random tick");
+        assert_eq!(y2, mid);
+        assert!(m2.may_tick(BlockPos::new(5, 300, 6)));
+
+        let (y3, m3) = cache
+            .next_masked_with((0, 0), &chunk, is_random, is_random, y2 + 16)
+            .expect("high cubic section must random tick");
+        assert_eq!(y3, high);
+        assert!(m3.may_tick(BlockPos::new(7, 50_000, 8)));
+
+        assert!(
+            cache
+                .next_masked_with((0, 0), &chunk, is_random, is_random, y3 + 16)
+                .is_none(),
+            "iteration must terminate after the highest loaded ticking cube"
+        );
+
+        // Removing the ticking block invalidates that cube cleanly.
+        Arc::make_mut(&mut chunk).set(5, 300, 6, 0);
+        let (next_after_low, _) = cache
+            .next_masked_with((0, 0), &chunk, is_random, is_random, low + 16)
+            .expect("high cubic section must still tick");
+        assert_eq!(next_after_low, high);
     }
 }

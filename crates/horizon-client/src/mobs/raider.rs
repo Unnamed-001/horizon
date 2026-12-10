@@ -252,6 +252,36 @@ pub fn keeps_alive(m: &Mob, distance_squared: f64) -> bool {
 
 /// `Heightmap.Types.MOTION_BLOCKING_NO_LEAVES` position above (x, z).
 pub fn heightmap_pos(w: &MobWorld, x: i32, z: i32) -> [i32; 3] {
+    if w.world.shape.is_cubic() {
+        let y = w
+            .world
+            .chunks
+            .get(&(x >> 4, z >> 4))
+            .and_then(|c| c.cubic.as_ref())
+            .and_then(|col| {
+                let (lx, lz) = (x & 15, z & 15);
+                for (&cy, section) in col.cubes.iter().rev() {
+                    if section.blocks.uniform() == Some(w.world.air.0) {
+                        continue;
+                    }
+                    let base = cy << 4;
+                    for dy in (0..16).rev() {
+                        let s = horizon_world::registry::BlockStateId(
+                            section.get(crate::chunk::index(lx, dy, lz)),
+                        );
+                        let f = w.facts.get(s);
+                        if (f.full_collision || f.fluid != crate::blocks::Fluid::None)
+                            && !f.name.ends_with("leaves")
+                        {
+                            return Some(base + dy + 1);
+                        }
+                    }
+                }
+                None
+            })
+            .unwrap_or_else(|| w.world.bottom_y());
+        return [x, y, z];
+    }
     let top = w.world.top_y();
     let y = (w.world.bottom_y()..top)
         .rev()

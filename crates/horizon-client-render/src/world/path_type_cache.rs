@@ -142,6 +142,11 @@ impl PathTypeCache {
         }
     }
     fn get_or_compute(&self, pos: BlockPos, compute: impl FnOnce() -> PathType) -> PathType {
+        // `BlockPos::pack` stores 12-bit signed Y (`-2048..=2047`); bypass the cache outside
+        // that window so Cubic Chunks positions never collide across 4096-block bands.
+        if !(-2048..=2047).contains(&pos.y) {
+            return compute();
+        }
         let packed = pos.pack() as u64;
         let cell = &self.slots[slot(packed)];
         if let Some(kind) = cell.try_get(packed) {
@@ -153,6 +158,9 @@ impl PathTypeCache {
         kind
     }
     fn invalidate(&self, pos: BlockPos) {
+        if !(-2048..=2047).contains(&pos.y) {
+            return;
+        }
         let packed = pos.pack() as u64;
         self.slots[slot(packed)].invalidate(packed);
     }

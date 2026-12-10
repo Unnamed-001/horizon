@@ -4,6 +4,21 @@ use super::*;
 use mod_api::DimensionTransitionCause;
 
 impl Game<'_> {
+    /// Unwraps a 12-bit signed wire `BlockPos.y` (`-2048..2047`) to the nearest
+    /// 32-bit `Y` around the local player in Cubic Chunks worlds.
+    #[inline]
+    fn unwrap_cubic_wire_y(&self, wrapped_y: i32) -> i32 {
+        if !self.world.shape.is_cubic() {
+            return wrapped_y;
+        }
+        let Some(ref_y) = self.player.as_ref().map(|p| p.position.y) else {
+            return wrapped_y;
+        };
+        let base = ref_y.floor() as i32;
+        let delta = (wrapped_y - base + 2048).rem_euclid(4096) - 2048;
+        base.wrapping_add(delta)
+    }
+
     pub(super) fn apply_packet_body(&mut self, packet: C) -> Result<()> {
         self.observe_client_packet(&packet);
         match packet {
@@ -260,10 +275,17 @@ impl Game<'_> {
                     chunks_per_tick: 64.0,
                 }));
             }
-            C::BlockUpdate(p) => self.server_block(p.pos, p.state),
-            C::AddTransientBlock(p) => self.add_transient_block(p.pos, p.state),
+            C::BlockUpdate(mut p) => {
+                p.pos[1] = self.unwrap_cubic_wire_y(p.pos[1]);
+                self.server_block(p.pos, p.state);
+            }
+            C::AddTransientBlock(mut p) => {
+                p.pos[1] = self.unwrap_cubic_wire_y(p.pos[1]);
+                self.add_transient_block(p.pos, p.state);
+            }
             // ClientPacketListener.handleBlockDestruction: another player's crack.
-            C::BlockDestruction(p) => {
+            C::BlockDestruction(mut p) => {
+                p.pos[1] = self.unwrap_cubic_wire_y(p.pos[1]);
                 self.destroy_block_progress(p.id, p.pos, i32::from(p.progress));
             }
             C::SectionBlocksUpdate(p) => {
@@ -277,7 +299,8 @@ impl Game<'_> {
             // moveBlocks builds the moving block entities it animates, a note
             // block plays); what it doesn't handle reaches the client copy of
             // the block entity (chest lids, shulker boxes).
-            C::BlockEvent(p) => {
+            C::BlockEvent(mut p) => {
+                p.pos[1] = self.unwrap_cubic_wire_y(p.pos[1]);
                 let pos = horizon_core::position::BlockPos::new(p.pos[0], p.pos[1], p.pos[2]);
                 let triggered = self.with_level(|b, level, ticks| {
                     b.client_block_event(level, ticks, pos, i32::from(p.b0), i32::from(p.b1))
@@ -303,8 +326,12 @@ impl Game<'_> {
             // meal, waxing, a block broken by someone else).
             // ClientPacketListener.handleLevelEvent: a global one is heard
             // from anywhere (ClientLevel.globalLevelEvent).
-            C::LevelEvent(p) if p.global => self.global_level_event_sound(p.kind, p.pos),
-            C::LevelEvent(p) => {
+            C::LevelEvent(mut p) if p.global => {
+                p.pos[1] = self.unwrap_cubic_wire_y(p.pos[1]);
+                self.global_level_event_sound(p.kind, p.pos);
+            }
+            C::LevelEvent(mut p) => {
+                p.pos[1] = self.unwrap_cubic_wire_y(p.pos[1]);
                 if self.splash_sound(p.kind, p.pos) {
                     self.level_event_at(p.kind, p.pos, p.data);
                 }
@@ -1987,8 +2014,14 @@ impl Game<'_> {
                     self.drop_remote_chunks_out_of_range((p.x, p.z), distance);
                 }
             }
-            C::BlockEntityData(p) => self.remote_block_entity_packet(p),
-            C::OpenSignEditor(p) => self.remote_open_sign_editor(p),
+            C::BlockEntityData(mut p) => {
+                p.pos[1] = self.unwrap_cubic_wire_y(p.pos[1]);
+                self.remote_block_entity_packet(p);
+            }
+            C::OpenSignEditor(mut p) => {
+                p.pos[1] = self.unwrap_cubic_wire_y(p.pos[1]);
+                self.remote_open_sign_editor(p);
+            }
             C::OpenBook(p) => self.remote_open_book(p.hand),
             // handleSetSpawn: ClientLevel.setRespawnData, which spawn compasses point at.
             C::SetDefaultSpawnPosition(p) => {

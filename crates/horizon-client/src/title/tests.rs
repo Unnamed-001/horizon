@@ -1441,6 +1441,7 @@ fn create_world_tabs_follow_vanilla_and_their_choices_reach_the_action() {
         crate::save::WorldPreset::LargeBiomes,
         crate::save::WorldPreset::Amplified,
         crate::save::WorldPreset::SingleBiomeSurface,
+        crate::save::WorldPreset::Cubic,
         crate::save::WorldPreset::Normal,
     ] {
         f.title.click(world[0].1 + 10.0, world[0].2 + 10.0, size);

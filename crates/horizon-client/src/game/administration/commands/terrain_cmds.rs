@@ -146,8 +146,19 @@ impl Game<'_> {
     ) {
         for key in touched {
             self.world.modified.insert(*key);
-            for sy in 0..self.world.layout().sections() as i32 {
-                self.world.dirty_sections.insert((key.0, sy, key.1));
+            if self.world.shape.is_cubic() {
+                if let Some(chunk) = self.world.chunks.get(key)
+                    && let Some(col) = &chunk.cubic
+                {
+                    let cubes: Vec<i32> = col.cubes.keys().copied().collect();
+                    for cy in cubes {
+                        self.world.dirty_sections.insert((key.0, cy, key.1));
+                    }
+                }
+            } else {
+                for sy in 0..self.world.layout().sections() as i32 {
+                    self.world.dirty_sections.insert((key.0, sy, key.1));
+                }
             }
         }
         if let Some(host) = self.lan.as_mut() {

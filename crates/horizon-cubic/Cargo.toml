@@ -1,0 +1,13 @@
+[package]
+name = "horizon-cubic"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Core 3D cubic chunks data structures, heightmaps, lighting metadata, visibility, and shadow-paging region storage"
+
+[dependencies]
+horizon-core = { path = "../horizon-core" }
+
+[lints]
+workspace = true

@@ -6099,6 +6099,17 @@ impl Renderer {
             })
     }
 
+    /// Effective section-key Y base: `0` in cubic worlds (where `key.1` is absolute `cube_y`),
+    /// `layout.min_y()` in finite worlds.
+    #[inline(always)]
+    fn section_min_y(&self) -> i32 {
+        if self.layout.is_cubic() {
+            0
+        } else {
+            self.layout.min_y()
+        }
+    }
+
     pub fn has_section(&self, key: SectionKey) -> bool {
         self.sections.contains(key)
     }
@@ -6691,7 +6702,7 @@ impl Renderer {
         let now = Instant::now();
         // No section uploaded within the fade: all are whole, none is looked up.
         let all = !self.sections_fading_in(fade, now);
-        let min_y = self.layout.min_y();
+        let min_y = self.section_min_y();
         self.block_entities
             .iter()
             .filter(move |(key, _)| {
@@ -6700,9 +6711,9 @@ impl Renderer {
             })
             .filter_map(move |(key, blocks)| {
                 let origin = DVec3::new(
-                    f64::from(key.0 * 16 - 1),
-                    f64::from(min_y + key.1 * 16 - 1),
-                    f64::from(key.2 * 16 - 1),
+                    (i64::from(key.0) * 16 - 1) as f64,
+                    (i64::from(min_y) + i64::from(key.1) * 16 - 1) as f64,
+                    (i64::from(key.2) * 16 - 1) as f64,
                 ) - camera;
                 let min = origin.as_vec3();
                 // The last block's expanded bound ends at section_origin + 17.
@@ -6736,7 +6747,7 @@ impl Renderer {
             self.shadow_visible.iter().map(|v| v.key),
             &self.block_entities,
             camera,
-            self.layout.min_y(),
+            self.section_min_y(),
         )
     }
     /// Whether a shader pack's shadow pass drew the section holding block `pos` in the last
@@ -6744,7 +6755,7 @@ impl Renderer {
     pub fn shadow_pass_drew(&self, pos: [i32; 3]) -> bool {
         let key = (
             pos[0] >> 4,
-            (pos[1] - self.layout.min_y()) >> 4,
+            (pos[1] - self.section_min_y()) >> 4,
             pos[2] >> 4,
         );
         self.shadow_visible.iter().any(|v| v.key == key)
@@ -6826,8 +6837,13 @@ impl Renderer {
             self.occlusion.clear();
         } else {
             self.layout = layout;
-            self.occlusion = occlusion::Occlusion::new(layout.min_y(), layout.sections() as i32);
-            self.sections.set_min_y(layout.min_y());
+            if layout.is_cubic() {
+                self.occlusion = occlusion::Occlusion::new(0, 0);
+                self.sections.set_min_y(0);
+            } else {
+                self.occlusion = occlusion::Occlusion::new(layout.min_y(), layout.sections() as i32);
+                self.sections.set_min_y(layout.min_y());
+            }
         }
     }
     /// Lays the sections out as `translucent_split` says for the shader pack that
@@ -6941,6 +6957,9 @@ impl Renderer {
     }
     /// Whether the section at `key` has its mesh, for `lod_detail_columns`.
     fn set_detail(&mut self, key: SectionKey, meshed: bool) {
+        if self.layout.is_cubic() {
+            return;
+        }
         let column = (key.0, key.2);
         let mask = self
             .detail_columns
@@ -7018,10 +7037,11 @@ impl Renderer {
         // Most of the view at once (a teleport at render distance 32 drops some 3700
         // columns): a pass over each store instead of a lookup per section key, which
         // took 10 ms of one frame. Far terrain fades the sections out instead.
-        let keys = columns.len() * self.layout.sections();
-        if self.lods.is_empty()
-            && self.lod_cutout.is_empty()
-            && keys >= self.sections.len().max(BULK_REMOVAL_KEYS)
+        let keys = columns.len().saturating_mul(self.layout.sections());
+        if self.layout.is_cubic()
+            || (self.lods.is_empty()
+                && self.lod_cutout.is_empty()
+                && keys >= self.sections.len().max(BULK_REMOVAL_KEYS))
         {
             self.remove_columns_at_once(&columns);
             return;
@@ -7056,6 +7076,29 @@ impl Renderer {
                 } else if let Some(section) = self.sections.remove(key) {
                     released.push(section);
                 }
+            }
+        }
+        if block_entities {
+            self.block_entity_revision = next_block_entity_revision();
+        }
+        self.release_meshes(released);
+    }
+    /// Removes individual 3D section meshes (used by cubic vertical unloading).
+    pub fn remove_sections(&mut self, keys: impl IntoIterator<Item = SectionKey>) {
+        let mut released = Vec::new();
+        let mut block_entities = false;
+        for key in keys {
+            self.upload_retries.uploaded(key);
+            block_entities |= self.block_entities.remove(&key).is_some();
+            self.block_entity_section_revisions.remove(&key);
+            self.block_entity_membership_revisions.remove(&key);
+            self.block_entity_marks.borrow_mut().sections.remove(&key);
+            if self.light_blocks.remove(&key).is_some() {
+                self.light_revision += 1;
+            }
+            self.section_uploaded.remove(&key);
+            if let Some(section) = self.sections.remove(key) {
+                released.push(section);
             }
         }
         if block_entities {
@@ -9358,7 +9401,7 @@ impl Renderer {
             planes: frustum(cull_proj),
         };
         let camera = frame.camera;
-        let camera_section = camera_section(camera, self.layout.min_y());
+        let camera_section = camera_section(camera, self.section_min_y());
         // The water mirror draws the same lists: they take in what its camera sees too
         // (above the screen's top, the far shore, the trees against the sky).
         let mirror_plane = frame
@@ -9421,6 +9464,7 @@ impl Renderer {
             retiring: &self.lod_retiring,
         };
         if !frame.title
+            && !self.layout.is_cubic()
             && let Some(gpu) = &mut self.gpu_culling
         {
             let (sections, rows) = (&mut self.sections, self.layout.sections());
@@ -9429,11 +9473,11 @@ impl Renderer {
         // The near solid sections culled and drawn on the GPU (`gpu_culling`): never where a
         // shader pack's terrain, a shadow pass or the water mirror draws the CPU's lists, nor
         // under a native pack's `[displacement]`, whose grid takes its quads from the walk's
-        // `visible`. Decided before the walk, so that a pass whose buffers no longer fit can
-        // still switch GPU culling off.
+        // `visible`, nor in 3D cubic worlds where section Y spans 32-bit coordinates.
         let radius = (frame.detail_distance / 16.0) as i32;
         let displaced = self.executor.is_some_and(|c| c.displacement);
         let mut gpu_frame = self.gpu_culling.is_some()
+            && !self.layout.is_cubic()
             && !msaa_on
             && !frame.title
             && !pack_terrain
@@ -10012,6 +10056,7 @@ impl Renderer {
         let count = visible.len() + visible_lods.len();
         let budget = (count / 8).max(15).min(count);
         self.translucency_cursor %= count.max(1);
+        let section_min_y = self.section_min_y();
         for (i, v) in visible.iter().enumerate().rev() {
             let s = self.sections.get_mut(v.slot);
             if let Some((index_page, index_start)) = s.sorted_indices {
@@ -10021,7 +10066,7 @@ impl Renderer {
                 let scheduled = (i + count - self.translucency_cursor) % count < budget;
                 let origin = [
                     v.key.0 * 16,
-                    self.layout.min_y() + v.key.1 * 16,
+                    section_min_y.wrapping_add(v.key.1.wrapping_mul(16)),
                     v.key.2 * 16,
                 ];
                 if (!s.sort.is_sorted() || nearby || scheduled)
@@ -11383,6 +11428,7 @@ impl Renderer {
         // One of Horizon's own packs: this frame's inputs; in a timed frame its sky draws in a
         // pass of its own, so that it has a time of its own.
         let mut native_sky_pass = false;
+        let section_min_y = self.section_min_y();
         if !frame.title
             && let Some(native) = &mut self.external
         {
@@ -11399,7 +11445,7 @@ impl Renderer {
                 output: &output,
                 lights: &self.light_blocks,
                 light_revision: self.light_revision,
-                min_y: self.layout.min_y(),
+                min_y: section_min_y,
                 sky_visible,
                 scene: self.ray_scene.as_ref(),
                 lightmap: &self.lightmap_pixels,

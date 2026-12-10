@@ -4374,6 +4374,35 @@ impl Game<'_> {
             }
             return None;
         }
+        if self.world.shape.is_cubic() {
+            let chunk = self.world.chunks.get(&(x >> 4, z >> 4))?;
+            let col = chunk.cubic.as_ref()?;
+            let (lx, lz) = (x & 15, z & 15);
+            for (&cy, section) in col.cubes.iter().rev() {
+                if section.blocks.uniform().is_some_and(|v| {
+                    self.res
+                        .facts()
+                        .is_air(horizon_world::registry::BlockStateId(v))
+                }) {
+                    continue;
+                }
+                let base = cy << 4;
+                for dy in (0..16).rev() {
+                    let s = horizon_world::registry::BlockStateId(
+                        section.get(horizon_client::chunk::index(lx, dy, lz)),
+                    );
+                    if !self.res.facts().is_air(s) {
+                        let f = self.res.facts().get(s);
+                        let ok = f.full_collision
+                            && f.fluid == Fluid::None
+                            && !f.name.contains("leaves")
+                            && f.hardness >= 0.0;
+                        return ok.then_some(base + dy + 1);
+                    }
+                }
+            }
+            return None;
+        }
         let mut y = self.world.top_y() - 1;
         while y > self.world.bottom_y() {
             let s = self.world.block(x, y, z);
@@ -8128,6 +8157,35 @@ impl Game<'_> {
                 let Some(chunk) = self.world.chunks.get(&key).filter(|c| c.lit) else {
                     return false;
                 };
+                if self.world.shape.is_cubic() {
+                    if let Some(store) = self.streaming.cubic_save_store()
+                        && let Some(col) = &chunk.cubic
+                    {
+                        let _ = store.save_column_opacities(&[((chunk.x, chunk.z), &col.opacity)]);
+                        if !col.dirty_cubes.is_empty() {
+                            let entries: Vec<_> = col
+                                .dirty_cubes
+                                .iter()
+                                .filter_map(|&cy| {
+                                    let sec = col.cubes.get(&cy)?;
+                                    let ld = col.light_data.get(&cy);
+                                    Some((
+                                        horizon_cubic::CubePos::new(chunk.x, cy, chunk.z),
+                                        sec.as_ref(),
+                                        ld,
+                                    ))
+                                })
+                                .collect();
+                            if !entries.is_empty()
+                                && let Err(e) = store.save_cubes(entries)
+                            {
+                                log::warn!("Horizon cubic: failed to autosave cubes: {e}");
+                                return false;
+                            }
+                        }
+                    }
+                    return true;
+                }
                 let chunks = self.with_entities([chunk]);
                 match self
                     .save

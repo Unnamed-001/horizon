@@ -16,69 +16,124 @@ pub use pending_entity::{EntityLoadReason, PendingEntity};
 mod modified;
 pub use modified::{ChunkMark, ModifiedChunks};
 
-/// Sections (x, section index, z) waiting to be remeshed, kept by column
-/// (a bit per section index), so the mesh scheduler looks at each column once
-/// rather than at every section of it.
+/// Sections (x, section key, z) waiting to be remeshed, kept by column.
+/// Finite columns use the fast 256-bit `SectionMask` (`0..256`); 3D cubic
+/// columns (with arbitrary negative or `>= 256` `cube_y`) spill into `sparse`.
 #[derive(Clone, Debug, Default)]
 pub struct DirtySections {
     columns: crate::fast_hash::FxHashMap<(i32, i32), SectionMask>,
+    sparse: crate::fast_hash::FxHashMap<(i32, i32), std::collections::BTreeSet<i32>>,
 }
 impl DirtySections {
     pub fn insert(&mut self, (x, sy, z): (i32, i32, i32)) {
-        debug_assert!((0..SectionMask::CAPACITY as i32).contains(&sy));
-        self.columns.entry((x, z)).or_default().insert(sy as usize);
+        if (0..SectionMask::CAPACITY as i32).contains(&sy) {
+            self.columns.entry((x, z)).or_default().insert(sy as usize);
+        } else {
+            self.sparse.entry((x, z)).or_default().insert(sy);
+        }
     }
     /// Mark all sections in `mask` dirty for column `(x, z)`.
     pub fn insert_column_mask(&mut self, (x, z): (i32, i32), mask: SectionMask) {
         *self.columns.entry((x, z)).or_default() |= mask;
     }
     pub fn contains(&self, &(x, sy, z): &(i32, i32, i32)) -> bool {
-        (0..SectionMask::CAPACITY as i32).contains(&sy)
-            && self
-                .columns
+        if (0..SectionMask::CAPACITY as i32).contains(&sy) {
+            self.columns
                 .get(&(x, z))
                 .is_some_and(|m| m.contains(sy as usize))
+        } else {
+            self.sparse.get(&(x, z)).is_some_and(|s| s.contains(&sy))
+        }
     }
-    /// Remove a single section index, pruning its column entry if empty.
+    /// Remove a single section key, pruning its column entry if empty.
     pub fn remove(&mut self, (x, sy, z): (i32, i32, i32)) -> bool {
-        if !(0..SectionMask::CAPACITY as i32).contains(&sy) {
-            return false;
+        if (0..SectionMask::CAPACITY as i32).contains(&sy) {
+            let Some(mask) = self.columns.get_mut(&(x, z)) else {
+                return false;
+            };
+            let had = mask.contains(sy as usize);
+            mask.remove(sy as usize);
+            if mask.is_empty() {
+                self.columns.remove(&(x, z));
+            }
+            had
+        } else {
+            let Some(set) = self.sparse.get_mut(&(x, z)) else {
+                return false;
+            };
+            let had = set.remove(&sy);
+            if set.is_empty() {
+                self.sparse.remove(&(x, z));
+            }
+            had
         }
-        let Some(mask) = self.columns.get_mut(&(x, z)) else {
-            return false;
-        };
-        let had = mask.contains(sy as usize);
-        mask.remove(sy as usize);
-        if mask.is_empty() {
-            self.columns.remove(&(x, z));
-        }
-        had
     }
-    /// The dirty section indexes of column (x, z).
+    /// The dirty section indexes (`0..256`) of column (x, z).
     pub fn column(&self, x: i32, z: i32) -> SectionMask {
         self.columns.get(&(x, z)).copied().unwrap_or_default()
     }
-    /// The dirty section indexes of column (x, z), removed.
+    /// All dirty section keys (finite `0..256` and sparse cubic `i32`) of column `(x, z)`.
+    pub fn column_keys(&self, x: i32, z: i32) -> Vec<i32> {
+        let mut out = Vec::new();
+        if let Some(mask) = self.columns.get(&(x, z)) {
+            out.extend(mask.iter().map(|s| s as i32));
+        }
+        if let Some(set) = self.sparse.get(&(x, z)) {
+            out.extend(set.iter().copied());
+        }
+        out
+    }
+    /// The dirty section indexes (`0..256`) of column (x, z), removed.
     pub fn take_column(&mut self, x: i32, z: i32) -> SectionMask {
+        self.sparse.remove(&(x, z));
         self.columns.remove(&(x, z)).unwrap_or_default()
+    }
+    /// Removes and returns all dirty section keys (both finite and sparse cubic) of column `(x, z)`.
+    pub fn take_column_keys(&mut self, x: i32, z: i32) -> Vec<i32> {
+        let mut out = Vec::new();
+        if let Some(mask) = self.columns.remove(&(x, z)) {
+            out.extend(mask.iter().map(|s| s as i32));
+        }
+        if let Some(set) = self.sparse.remove(&(x, z)) {
+            out.extend(set);
+        }
+        out
     }
     /// Keep the columns `keep` accepts.
     pub fn retain_columns(&mut self, mut keep: impl FnMut(i32, i32) -> bool) {
         self.columns.retain(|&(x, z), _| keep(x, z));
+        self.sparse.retain(|&(x, z), _| keep(x, z));
     }
-    /// The columns holding dirty sections, with their section indexes.
+    /// The columns holding dirty finite sections (`0..256`), with their section masks.
     pub fn columns(&self) -> impl Iterator<Item = ((i32, i32), SectionMask)> + '_ {
         self.columns.iter().map(|(&c, &m)| (c, m))
     }
+    /// All dirty `(cx, sy, cz)` keys across both finite and sparse cubic storage.
+    pub fn all_entries(&self) -> Vec<(i32, i32, i32)> {
+        let mut out = Vec::with_capacity(self.len());
+        for (&(x, z), mask) in &self.columns {
+            for sy in mask.iter() {
+                out.push((x, sy as i32, z));
+            }
+        }
+        for (&(x, z), set) in &self.sparse {
+            for &sy in set {
+                out.push((x, sy, z));
+            }
+        }
+        out
+    }
     pub fn clear(&mut self) {
         self.columns.clear();
+        self.sparse.clear();
     }
     pub fn is_empty(&self) -> bool {
-        self.columns.is_empty()
+        self.columns.is_empty() && self.sparse.is_empty()
     }
     /// How many sections are dirty.
     pub fn len(&self) -> usize {
-        self.columns.values().map(SectionMask::len).sum()
+        self.columns.values().map(SectionMask::len).sum::<usize>()
+            + self.sparse.values().map(std::collections::BTreeSet::len).sum::<usize>()
     }
 }
 pub struct World {
@@ -468,7 +523,7 @@ impl World {
     /// lowest Y (0 in the Nether and the End), not the chunks' widened column.
     /// An entity below it is out of the world.
     pub fn below_world_y(&self) -> f64 {
-        f64::from(self.shape.min_y - 64)
+        f64::from(self.shape.min_y) - 64.0
     }
     /// The biome table index of the noise cell at a block (`ChunkAccess.getNoiseBiome`): a
     /// cell above or below the level reads its top or bottom cells, not the cells the chunks'
@@ -526,10 +581,11 @@ impl World {
         let columns = |c0: f64| {
             ((c0 - 8.0 - reach) / 16.0).ceil() as i32..=((c0 - 8.0 + reach) / 16.0).floor() as i32
         };
+        let is_cubic = self.shape.is_cubic();
         let mut nearby = Vec::new();
         for (cx, cz) in columns(cx0).flat_map(|cx| columns(cz0).map(move |cz| (cx, cz))) {
-            let sections = self.dirty_sections.column(cx, cz);
-            if sections.is_empty() {
+            let keys = self.dirty_sections.column_keys(cx, cz);
+            if keys.is_empty() {
                 continue;
             }
             let sx = f64::from(cx * 16 + 8) - cx0;
@@ -538,8 +594,12 @@ impl World {
             if horiz > max_dist_sq {
                 continue;
             }
-            for sy in sections.iter().map(|s| s as i32) {
-                let sy_d = f64::from(bottom_y + sy * 16 + 8) - cy0;
+            for sy in keys {
+                let sy_d = if is_cubic {
+                    (i64::from(sy) * 16 + 8) as f64 - cy0
+                } else {
+                    f64::from(bottom_y + sy * 16 + 8) - cy0
+                };
                 let dist_sq = horiz + sy_d * sy_d;
                 if dist_sq <= max_dist_sq {
                     nearby.push((dist_sq, (cx, sy, cz)));
@@ -567,18 +627,18 @@ impl World {
         notify: bool,
     ) -> crate::Result<()> {
         let Some(write) = self.chunks.mutate_chunk((x >> 4, z >> 4), |chunk| {
-            let min_y = chunk.min_y();
+            let is_cubic = chunk.is_cubic();
             let sections = chunk.sections.len() as i32;
-            if chunk.section_index(y).is_none() {
+            let Some(sy) = chunk.section_key_for_y(y) else {
                 return Err("write outside world height");
-            }
+            };
             let lit = chunk.lit;
             let previous = Arc::make_mut(chunk).set(x & 15, y, z & 15, state.0);
-            Ok((min_y, sections, lit, previous))
+            Ok((is_cubic, sy, sections, lit, previous))
         }) else {
             return Err("write outside resident chunks".into());
         };
-        let (min_y, sections, lit, previous) = write?;
+        let (is_cubic, sy, sections, lit, previous) = write?;
         if previous != state.0 {
             self.block_entities
                 .state_changed((x, y, z), previous, state.0);
@@ -601,7 +661,6 @@ impl World {
             // the sections it can reach: this section, the one above/below
             // only on a section face, and a neighbour column only on a chunk
             // border (the diagonal only where both borders meet).
-            let sy = (y - min_y) >> 4;
             let local_y = y & 15;
             let record_immediate = self.player_edit_depth > 0;
             let mark =
@@ -613,10 +672,10 @@ impl World {
                         }
                     };
                     insert((bx >> 4, sy, bz >> 4));
-                    if local_y == 0 && sy > 0 {
+                    if local_y == 0 && (is_cubic || sy > 0) {
                         insert((bx >> 4, sy - 1, bz >> 4));
                     }
-                    if local_y == 15 && sy + 1 < sections {
+                    if local_y == 15 && (is_cubic || sy + 1 < sections) {
                         insert((bx >> 4, sy + 1, bz >> 4));
                     }
                 };
@@ -720,9 +779,13 @@ impl World {
                     continue;
                 };
                 for sy in lo[1] >> 4..=hi[1] >> 4 {
-                    if let Some(s) = chunk.section_index(sy << 4) {
-                        let (uid, edits) = chunk.sections[s].blocks.stamp();
-                        stamp.push((cx, cz, s as i32, uid, edits))?;
+                    if let Some(key) = chunk.section_key_for_y(sy << 4) {
+                        if let Some(sec) = chunk.section_by_key(key) {
+                            let (uid, edits) = sec.blocks.stamp();
+                            stamp.push((cx, cz, key, uid, edits))?;
+                        } else {
+                            stamp.push((cx, cz, key, 0, 0))?;
+                        }
                     }
                 }
             }
@@ -754,6 +817,26 @@ impl World {
                     }
                     continue;
                 };
+                if chunk.is_cubic() {
+                    for cy in lo[1] >> 4..=hi[1] >> 4 {
+                        match chunk.section_by_key(cy) {
+                            Some(sec) => {
+                                let blocks = &sec.blocks;
+                                if blocks.is_global()
+                                    || blocks.maybe_has(|v| matches(BlockStateId(v)))
+                                {
+                                    return true;
+                                }
+                            }
+                            None => {
+                                if matches(self.air) {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
                 for s in sections.clone() {
                     let blocks = &chunk.sections[s as usize].blocks;
                     if blocks.is_global() || blocks.maybe_has(|v| matches(BlockStateId(v))) {

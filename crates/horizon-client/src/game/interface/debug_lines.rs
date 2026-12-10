@@ -279,7 +279,15 @@ impl Game<'_> {
         };
         let distance = self.settings.render_distance;
         let side = (distance * 2 + 1) as usize;
-        let total = side * side * (self.world.layout().height() / 16) as usize;
+        let total = if self.world.shape.is_cubic() {
+            self.world
+                .chunks
+                .values()
+                .map(|c| c.cubic.as_ref().map_or(c.sections.len(), |col| col.cubes.len()))
+                .sum()
+        } else {
+            side * side * (self.world.layout().height() / 16) as usize
+        };
         d.line(format!(
             "C: {}/{total} (s) D: {distance}, pC: {:03}, aB: {:02}",
             r.drawn_sections,
@@ -408,6 +416,28 @@ impl Game<'_> {
             .world_surface(x, z, |s| properties.heightmap_state(s).is_air());
         if kind == HeightmapType::WorldSurface {
             return surface;
+        }
+        if self.world.shape.is_cubic() {
+            if let Some(chunk) = self.world.chunks.get(&(x >> 4, z >> 4))
+                && let Some(col) = &chunk.cubic
+            {
+                for (&cube_y, section) in col.cubes.iter().rev() {
+                    if section.blocks.uniform() == Some(self.world.air.0) {
+                        continue;
+                    }
+                    let base = cube_y << 4;
+                    if base >= surface {
+                        continue;
+                    }
+                    let hi = (base + 16).min(surface);
+                    if let Some(y) = (base..hi).rev().find(|&y| {
+                        kind.is_opaque(properties.heightmap_state(self.world.block(x, y, z)))
+                    }) {
+                        return y + 1;
+                    }
+                }
+            }
+            return self.world.bottom_y();
         }
         (self.world.bottom_y()..surface)
             .rev()

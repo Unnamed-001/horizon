@@ -142,6 +142,28 @@ impl<T: Copy> PoiSections<T> {
         out: &mut Vec<(i32, SectionPois<T>)>,
     ) {
         out.clear();
+        if let Some(col) = &chunk.cubic {
+            let (first_cy, last_cy) = (y0 >> 4, y1 >> 4);
+            if first_cy > last_cy {
+                return;
+            }
+            for (&cy, section) in col.cubes.range(first_cy..=last_cy) {
+                if !section.blocks.maybe_has(|v| kind(v).is_some()) {
+                    continue;
+                }
+                let mut states = [0u32; 4096];
+                section.unpack(&mut states);
+                let pois: SectionPois<T> = states
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, &state)| kind(state).map(|poi| (i as u16, poi)))
+                    .collect();
+                if !pois.is_empty() {
+                    out.push((cy << 4, pois));
+                }
+            }
+            return;
+        }
         let (first, last) = ((y0 - min_y) >> 4, (y1 - min_y) >> 4);
         if first > last {
             return;
@@ -263,5 +285,24 @@ mod tests {
         let lists = index.sections.lock().unwrap();
         assert!(lists.len <= 2);
         assert!(lists.by_column[&(0, 0)][0].is_some());
+    }
+
+    #[test]
+    fn cubic_column_lists_pois_at_floating_island_y() {
+        let index = PoiSections::<u8>::default();
+        let kind = |v: u32| (v == 5).then_some(5);
+        let mut chunk = Arc::new(Chunk::empty_cubic(0, 0));
+        Arc::make_mut(&mut chunk).set(3, 1056, 4, 5);
+        Arc::make_mut(&mut chunk).set(7, -50_000, 8, 5);
+
+        let mut out = Vec::new();
+        index.column(&chunk, chunk.min_y(), (1040, 1080), kind, &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].0, 1056);
+        assert_eq!(&*out[0].1, &[(4 << 4 | 3, 5)]);
+
+        index.column(&chunk, chunk.min_y(), (-50_032, -49_980), kind, &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].0, (-50_000i32 >> 4) << 4);
     }
 }

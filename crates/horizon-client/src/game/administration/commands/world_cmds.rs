@@ -2070,11 +2070,29 @@ impl Game<'_> {
                 "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
             )
         };
-        let mut y = max_y.min(self.world.shape.max_y()) + 1;
+        let (start_y, floor_y) = if self.world.shape.is_cubic() {
+            let surf = self.world_surface(x, z);
+            let top = max_y.min(surf.saturating_add(16));
+            let floor = self
+                .world
+                .chunks
+                .get(&chunk)
+                .and_then(|c| c.cubic.as_ref())
+                .and_then(|col| col.cubes.keys().next().copied())
+                .map(|cy| cy << 4)
+                .unwrap_or_else(|| top.saturating_sub(256));
+            (top + 1, floor.max(self.world.shape.min_y))
+        } else {
+            (
+                max_y.min(self.world.shape.max_y()) + 1,
+                self.world.shape.min_y,
+            )
+        };
+        let mut y = start_y;
         let mut air2 = air(y);
         y -= 1;
         let mut air1 = air(y);
-        while y > self.world.shape.min_y {
+        while y > floor_y {
             y -= 1;
             let current = air(y);
             if !current && air1 && air2 {

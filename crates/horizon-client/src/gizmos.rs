@@ -213,10 +213,25 @@ impl Gizmos {
     }
     /// `ChunkBorderRenderer.emitGizmos` around the camera entity's block.
     pub fn chunk_borders(&mut self, camera_block: [i32; 3], min_y: i32, max_y: i32) {
+        /// Vertical half-extent (in blocks, aligned to 16-block cubes) drawn
+        /// when the world's build height exceeds vanilla scale (e.g. Cubic
+        /// Chunks), avoiding gigabyte allocations across a 1-billion-block
+        /// vertical range while keeping the surrounding 3D cube grid visible.
+        const CUBIC_BORDER_HALF_HEIGHT: i32 = 128;
+
         let x0 = f64::from(camera_block[0] & !15);
         let z0 = f64::from(camera_block[2] & !15);
         let section_y = camera_block[1] & !15;
-        let (ymin, ymax) = (min_y as f32 as f64, (max_y + 1) as f32 as f64);
+        let (min_y, max_y) = if i64::from(max_y) - i64::from(min_y) > 1024 {
+            let lo = section_y.saturating_sub(CUBIC_BORDER_HALF_HEIGHT).max(min_y);
+            let hi = section_y
+                .saturating_add(CUBIC_BORDER_HALF_HEIGHT + 15)
+                .min(max_y);
+            (lo, hi)
+        } else {
+            (min_y, max_y)
+        };
+        let (ymin, ymax) = (f64::from(min_y), f64::from(max_y) + 1.0);
         let column = |g: &mut Self, x: f64, z: f64, color: u32, width: f32| {
             g.line([x, ymin, z], [x, ymax, z], color, width);
         };
@@ -255,14 +270,15 @@ impl Gizmos {
             g.line([x0 + 16.0, y, z0 + 16.0], [x0 + 16.0, y, z0], color, width);
             g.line([x0 + 16.0, y, z0], [x0, y, z0], color, width);
         };
-        let mut y = min_y;
-        while y <= max_y + 1 {
-            let color = if y % 8 == 0 {
+        let y_end = i64::from(max_y) + 1;
+        let mut y = i64::from(min_y);
+        while y <= y_end {
+            let color = if y.rem_euclid(8) == 0 {
                 CELL_BORDER
             } else {
                 CHUNK_YELLOW
             };
-            ring(self, f64::from(y as f32), color, 1.0);
+            ring(self, y as f64, color, 1.0);
             y += 2;
         }
         for x in [0.0, 16.0] {
@@ -280,9 +296,9 @@ impl Gizmos {
                 color: MAJOR_LINES,
                 width: 1.0,
             }));
-        let mut y = min_y;
-        while y <= max_y + 1 {
-            ring(self, f64::from(y), MAJOR_LINES, 4.0);
+        let mut y = i64::from(min_y);
+        while y <= y_end {
+            ring(self, y as f64, MAJOR_LINES, 4.0);
             y += 16;
         }
     }
@@ -579,6 +595,34 @@ mod tests {
         };
         assert_eq!(ring_at(8.0).color, CELL_BORDER);
         assert_eq!(ring_at(2.0).color, CHUNK_YELLOW);
+    }
+
+    #[test]
+    fn chunk_borders_are_bounded_for_cubic_vertical_range() {
+        const CUBIC_MIN_Y: i32 = -(1 << 29);
+        const CUBIC_MAX_Y: i32 = (1 << 29) - 1;
+
+        for (y, expected_lo, expected_hi) in [
+            (70, 64 - 128, 64 + 144),
+            (1056, 1056 - 128, 1056 + 144),
+            (-50_000, -50_000 - 128, -50_000 + 144),
+            (CUBIC_MIN_Y, CUBIC_MIN_Y, CUBIC_MIN_Y + 144),
+            (CUBIC_MAX_Y, (CUBIC_MAX_Y & !15) - 128, CUBIC_MAX_Y + 1),
+        ] {
+            let mut g = Gizmos::default();
+            g.chunk_borders([37, y, -5], CUBIC_MIN_Y, CUBIC_MAX_Y);
+            assert!(
+                g.lines.len() <= 700,
+                "expected bounded cubic chunk border lines at y={y}, got {}",
+                g.lines.len()
+            );
+            assert_eq!(g.on_top.len(), 12);
+            let sec_y = f64::from(y & !15);
+            assert_eq!(g.on_top[0].start, [32.0, sec_y, -16.0]);
+            assert_eq!(g.on_top[11].end, [48.0, sec_y + 16.0, 0.0]);
+            assert_eq!(g.lines[0].start[1], f64::from(expected_lo));
+            assert_eq!(g.lines[0].end[1], f64::from(expected_hi));
+        }
     }
 
     #[test]

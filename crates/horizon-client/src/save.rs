@@ -3650,6 +3650,9 @@ impl SaveDir {
         registry: &BlockRegistry,
         biomes: &Biomes,
     ) -> Result<usize> {
+        if self.shape.is_cubic() {
+            return Ok(0);
+        }
         biomes.ensure_saveable()?;
         let tables = self.tables.get().map(|t| &**t);
         let records = chunks
@@ -3678,6 +3681,9 @@ impl SaveDir {
         Ok(chunks.len())
     }
     fn save_poi(&self, chunks: &[Arc<Chunk>], wait: bool) -> Result<()> {
+        if self.shape.is_cubic() {
+            return Ok(());
+        }
         let Some(tables) = self.tables.get() else {
             return Ok(());
         };
@@ -3705,6 +3711,9 @@ impl SaveDir {
         registry: &'static BlockRegistry,
         biomes: &Arc<Biomes>,
     ) -> Result<usize> {
+        if self.shape.is_cubic() {
+            return Ok(0);
+        }
         let encoding = self.encoding_for_save_later(chunks, registry, biomes)?;
         let records = chunks
             .iter()
@@ -4097,15 +4106,18 @@ pub enum WorldPreset {
     /// (`DebugLevelSource`). The create screen offers it only with Alt held;
     /// a data pack, `level-type` or a saved world names it too.
     Debug,
+    /// `horizon:cubic`: 3D Cubic Chunks (`16×16×16` sparse cubes across 32-bit Y).
+    Cubic,
 }
 impl WorldPreset {
     /// The presets, in the order the world-type button cycles through them.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Normal,
         Self::Flat,
         Self::LargeBiomes,
         Self::Amplified,
         Self::SingleBiomeSurface,
+        Self::Cubic,
     ];
     /// The preset's registry id (`minecraft:normal`).
     pub const fn id(self) -> &'static str {
@@ -4116,6 +4128,7 @@ impl WorldPreset {
             Self::Amplified => "minecraft:amplified",
             Self::SingleBiomeSurface => "minecraft:single_biome_surface",
             Self::Debug => "minecraft:debug_all_block_states",
+            Self::Cubic => "horizon:cubic",
         }
     }
     /// The preset an id names, if it is one of them.
@@ -4135,6 +4148,7 @@ impl WorldPreset {
             Self::Amplified => "generator.minecraft.amplified",
             Self::SingleBiomeSurface => "generator.minecraft.single_biome_surface",
             Self::Debug => "generator.minecraft.debug_all_block_states",
+            Self::Cubic => "generator.horizon.cubic",
         }
     }
     /// The preset the world-type button cycles to next.
@@ -4162,6 +4176,9 @@ impl WorldPreset {
         }
         if text(generator.get("type")).as_deref() == Some("minecraft:debug") {
             return Self::Debug;
+        }
+        if text(generator.get("type")).as_deref() == Some("horizon:cubic") {
+            return Self::Cubic;
         }
         let source = generator.get("biome_source");
         let fixed = text(source.and_then(|s| s.get("type"))).as_deref() == Some("minecraft:fixed");
@@ -4243,6 +4260,32 @@ pub fn write_world_seed(dir: &Path, seed: i64) -> Result<()> {
         }
         _ => write_world_gen_settings(dir, seed, WorldGen::default()),
     }
+}
+/// Whether a saved world uses 3D Cubic Chunks (`horizon:cubic`).
+pub fn is_cubic_world(world: &Path) -> bool {
+    WorldGen::read(world).is_some_and(|w| w.preset == WorldPreset::Cubic)
+}
+/// Whether a saved Normal world should use the extended `-1024..+1024` Cubic Chunks
+/// Overworld height instead of vanilla's `-64..320`. Existing legacy `.mca` worlds
+/// without `region3d/` stay vanilla so older saves are never corrupted.
+pub fn is_extended_normal_world(world: &Path) -> bool {
+    if !WorldGen::read(world).is_some_and(|w| w.preset == WorldPreset::Normal) {
+        return false;
+    }
+    if world.join("region3d").is_dir() {
+        return true;
+    }
+    let has_legacy_mca = std::fs::read_dir(world.join("region"))
+        .ok()
+        .is_some_and(|entries| {
+            entries.flatten().any(|e| {
+                e.path()
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("mca"))
+            })
+        });
+    !has_legacy_mca
 }
 /// Writes a new world's `world_gen_settings` (seed, options and dimensions).
 pub fn write_world_gen_settings(dir: &Path, seed: i64, options: WorldGen) -> Result<()> {

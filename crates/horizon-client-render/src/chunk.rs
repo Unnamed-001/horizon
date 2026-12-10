@@ -15,6 +15,19 @@ pub const MIN_Y: i32 = -64;
 pub const HEIGHT: i32 = 384;
 pub const SECTIONS: usize = (HEIGHT / 16) as usize;
 
+/// Vertical bounds for 3D Cubic Chunks worlds (`-536_870_912..+536_870_912`,
+/// over 1 billion blocks tall, chosen so `min_y + height` and `min_y - 64`
+/// never overflow signed 32-bit `i32`).
+pub const CUBIC_MIN_Y: i32 = -(1 << 29);
+pub const CUBIC_HEIGHT: i32 = 1 << 30;
+pub const CUBIC_MAX_Y: i32 = 1 << 29;
+
+/// Extended Normal Overworld vertical bounds (`-1024..+1024`, 2048 blocks tall):
+/// a finite fraction of Cubic Chunks' 3D height range with sparse `16×16×16` streaming.
+pub const EXTENDED_MIN_Y: i32 = -1024;
+pub const EXTENDED_HEIGHT: i32 = 2048;
+pub const EXTENDED_MAX_Y: i32 = 1024;
+
 /// A level's build range, skylight and ceiling, from its dimension type
 /// (`min_y`, `height`, `logical_height`, `has_skylight`, `has_ceiling`), as
 /// `LevelHeightAccessor` and `SerializableChunkData.write` read them.
@@ -50,6 +63,28 @@ impl LevelShape {
         height: 256,
         logical_height: 256,
     };
+    /// Cubic Chunks Overworld (`±536,870,912` blocks vertically, sparse `16×16×16` cubes).
+    pub const CUBIC_OVERWORLD: Self = Self {
+        sky_light: true,
+        has_ceiling: false,
+        min_y: CUBIC_MIN_Y,
+        height: CUBIC_HEIGHT,
+        logical_height: CUBIC_HEIGHT,
+    };
+    /// Normal Overworld with extended `-1024..+1024` Cubic Chunks height (2048 blocks tall).
+    pub const EXTENDED_OVERWORLD: Self = Self {
+        sky_light: true,
+        has_ceiling: false,
+        min_y: EXTENDED_MIN_Y,
+        height: EXTENDED_HEIGHT,
+        logical_height: EXTENDED_HEIGHT,
+    };
+    /// Whether this level uses 3D sparse Cubic Chunks instead of finite 2D columns.
+    #[inline(always)]
+    pub const fn is_cubic(self) -> bool {
+        self.height > 4064
+            || (self.min_y == EXTENDED_MIN_Y && self.height == EXTENDED_HEIGHT)
+    }
     /// A dimension type's shape, checked as its codec checks it.
     pub fn new(
         min_y: i32,
@@ -96,9 +131,15 @@ impl LevelShape {
     }
     /// The sections a chunk of this level holds: the level's, widened to the
     /// vanilla Overworld's `-64..320` so that vanilla's Nether and End keep
-    /// the 24 sections they have always had.
+    /// the 24 sections they have always had. Cubic levels use sparse 3D cubes.
     pub fn column(self) -> ColumnLayout {
-        ColumnLayout::of_level(self.min_y, self.height)
+        if self.min_y == EXTENDED_MIN_Y && self.height == EXTENDED_HEIGHT {
+            ColumnLayout::EXTENDED_CUBIC
+        } else if self.is_cubic() {
+            ColumnLayout::CUBIC
+        } else {
+            ColumnLayout::of_level(self.min_y, self.height)
+        }
     }
 }
 
@@ -175,12 +216,28 @@ impl Default for LevelShapes {
 pub struct ColumnLayout {
     min_y: i32,
     sections: usize,
+    cubic: bool,
 }
 impl ColumnLayout {
     pub const VANILLA: Self = Self {
         min_y: MIN_Y,
         sections: SECTIONS,
+        cubic: false,
     };
+    pub const CUBIC: Self = Self {
+        min_y: CUBIC_MIN_Y,
+        sections: (CUBIC_HEIGHT >> 4) as usize,
+        cubic: true,
+    };
+    pub const EXTENDED_CUBIC: Self = Self {
+        min_y: EXTENDED_MIN_Y,
+        sections: (EXTENDED_HEIGHT >> 4) as usize,
+        cubic: true,
+    };
+    #[inline(always)]
+    pub const fn is_cubic(self) -> bool {
+        self.cubic
+    }
     /// The column of a level from `min_y`, `height` high
     /// (`LevelShape::column`).
     pub fn of_level(min_y: i32, height: i32) -> Self {
@@ -189,6 +246,7 @@ impl ColumnLayout {
         Self {
             min_y: low,
             sections: ((high - low) / 16) as usize,
+            cubic: false,
         }
     }
     /// `DimensionType.MIN_Y`, `MAX_Y`: 12 bits of `BlockPos` Y, less 32.
@@ -217,6 +275,7 @@ impl ColumnLayout {
         Ok(Self {
             min_y,
             sections: (height / 16) as usize,
+            cubic: false,
         })
     }
     #[inline(always)]
@@ -253,7 +312,7 @@ impl ColumnLayout {
 pub fn every_section(layout: ColumnLayout) -> &'static [bool] {
     static ALL: [bool; crate::section_mask::SectionMask::CAPACITY] =
         [true; crate::section_mask::SectionMask::CAPACITY];
-    &ALL[..layout.sections()]
+    &ALL[..layout.sections().min(ALL.len())]
 }
 impl Default for ColumnLayout {
     fn default() -> Self {
@@ -854,6 +913,97 @@ impl ColumnCensus {
             + self.column_bytes
     }
 }
+/// Sparse 3D cube storage attached to a [`Chunk`] column in cubic worlds.
+#[derive(Clone)]
+pub struct CubicColumn {
+    /// Column vertical bounds (either unbounded `ColumnLayout::CUBIC` or bounded `EXTENDED_CUBIC`).
+    pub layout: ColumnLayout,
+    /// Loaded `16×16×16` sections keyed by absolute `cube_y` (`block_y >> 4`).
+    pub cubes: std::collections::BTreeMap<i32, Arc<Section>>,
+    /// Persistent segment-compressed opacity index covering all ever-tracked cubes
+    /// in this column across unbounded 32-bit `Y`.
+    pub opacity: horizon_cubic::ServerHeightMap,
+    /// Per-cube 48-bit deferred boundary light checks and `LastHeightMap` drift tracking.
+    pub light_data: crate::fast_hash::FxHashMap<i32, horizon_cubic::CubeLightData>,
+    /// Absolute `cube_y`s modified since the last save.
+    pub dirty_cubes: crate::fast_hash::FxHashSet<i32>,
+    /// Absolute `cube_y`s that have completed initial 3×3×3 lighting.
+    pub lit_cubes: crate::fast_hash::FxHashSet<i32>,
+    /// Absolute `cube_y`s that have been meshed at least once.
+    pub meshed_cubes: crate::fast_hash::FxHashSet<i32>,
+}
+
+impl Default for CubicColumn {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CubicColumn {
+    pub fn new() -> Self {
+        Self::with_layout(ColumnLayout::CUBIC)
+    }
+
+    pub fn with_layout(layout: ColumnLayout) -> Self {
+        Self {
+            layout,
+            cubes: std::collections::BTreeMap::new(),
+            opacity: horizon_cubic::ServerHeightMap::new(),
+            light_data: Default::default(),
+            dirty_cubes: Default::default(),
+            lit_cubes: Default::default(),
+            meshed_cubes: Default::default(),
+        }
+    }
+
+    /// Commits a cube's non-air block opacities into the persistent `ServerHeightMap`.
+    pub fn track_cube_surface(&mut self, cube_y: i32, section: &Section) {
+        self.track_cube_opacity(cube_y, section, |state| state != 0);
+    }
+
+    /// Commits only truly light-occluding blocks (per `is_opaque`) into the persistent
+    /// `ServerHeightMap`, leaving transparent/translucent blocks (glass, leaves, water,
+    /// torches) from casting false solid column shadows.
+    pub fn track_cube_opacity(
+        &mut self,
+        cube_y: i32,
+        section: &Section,
+        is_opaque: impl Fn(u32) -> bool,
+    ) {
+        if section.is_uniform(0) {
+            return;
+        }
+        let base_y = cube_y << 4;
+        if section.blocks.bits() == 0 {
+            if is_opaque(section.blocks.get(0)) {
+                for lz in 0..16 {
+                    for lx in 0..16 {
+                        for dy in 0..16 {
+                            self.opacity.on_opacity_change(lx, base_y + dy, lz, 1);
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        let mut values = [0u32; 4096];
+        section.unpack(&mut values);
+        for dy in 0..16 {
+            let y = base_y + dy;
+            let row = &values[(dy as usize) << 8..((dy as usize) << 8) + 256];
+            for lz in 0..16 {
+                let z_off = lz << 4;
+                for lx in 0..16 {
+                    let s = row[z_off | lx];
+                    if s != 0 && is_opaque(s) {
+                        self.opacity.on_opacity_change(lx, y, lz, 1);
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Chunk {
     pub x: i32,
@@ -861,6 +1011,9 @@ pub struct Chunk {
     /// The minimum block Y of `sections[0]` (the layout's when it was made).
     min_y: i32,
     pub sections: Vec<Arc<Section>>,
+    /// Present only in 3D Cubic Chunks levels; holds sparse `16×16×16` cubes keyed by
+    /// absolute `cube_y` plus the persistent unbounded-Y `ServerHeightMap`.
+    pub cubic: Option<Box<CubicColumn>>,
     /// `Heightmap.Types.WORLD_SURFACE` per column (`z << 4 | x`): one above
     /// the highest non-air block, or the column's minimum Y. Built on the first read; a
     /// `set` that can move a column's surface marks that column, found again on its next read.
@@ -938,7 +1091,20 @@ impl Chunk {
     pub fn empty(x: i32, z: i32) -> Self {
         Self::with_layout(x, z, ColumnLayout::VANILLA)
     }
+    /// An empty 3D Cubic Chunks column with sparse cube storage and unbounded-Y heightmap.
+    pub fn empty_cubic(x: i32, z: i32) -> Self {
+        Self::empty_cubic_with_layout(x, z, ColumnLayout::CUBIC)
+    }
+    /// An empty 3D Cubic Chunks column constrained to `layout`'s vertical bounds.
+    pub fn empty_cubic_with_layout(x: i32, z: i32, layout: ColumnLayout) -> Self {
+        let mut chunk = Self::new_with_sections(x, z, layout, Vec::new());
+        chunk.cubic = Some(Box::new(CubicColumn::with_layout(layout)));
+        chunk
+    }
     pub fn with_layout(x: i32, z: i32, layout: ColumnLayout) -> Self {
+        if layout.is_cubic() {
+            return Self::empty_cubic_with_layout(x, z, layout);
+        }
         let empty = shared_empty_section();
         Self::new_with_sections(x, z, layout, vec![empty; layout.sections()])
     }
@@ -1010,6 +1176,7 @@ impl Chunk {
             z,
             min_y: layout.min_y(),
             sections,
+            cubic: None,
             surface: Heights::default(),
             motion_blocking: Heights::default(),
             lit: false,
@@ -1032,6 +1199,9 @@ impl Chunk {
     /// The [`Self::dynamic_emission`] key of the cell at `y` (chunk-local `x`, `z`):
     /// `section << 12 | y << 8 | z << 4 | x`; `None` outside the column.
     pub fn dynamic_cell(&self, x: i32, y: i32, z: i32) -> Option<u32> {
+        if self.is_cubic() {
+            return None;
+        }
         Some((self.section_index(y)? as u32) << 12 | index(x, y, z) as u32)
     }
     /// The original `structures.starts`, including starts with unknown pieces.
@@ -1042,6 +1212,82 @@ impl Chunk {
             _ => None,
         }
     }
+    /// Whether this chunk column stores sparse 3D Cubic Chunks.
+    #[inline(always)]
+    pub fn is_cubic(&self) -> bool {
+        self.cubic.is_some()
+    }
+    /// Inserts or replaces a single `16×16×16` cube at absolute `cube_y` in a cubic column.
+    pub fn insert_cubic_section(&mut self, cube_y: i32, section: Arc<Section>, track_surface: bool) {
+        self.insert_cubic_section_with_opacity(cube_y, section, track_surface, |state| state != 0);
+    }
+    /// Inserts or replaces a single `16×16×16` cube at absolute `cube_y` in a cubic column,
+    /// recording only blocks where `is_opaque(state)` is true into the column's opacity heightmap.
+    pub fn insert_cubic_section_with_opacity(
+        &mut self,
+        cube_y: i32,
+        section: Arc<Section>,
+        track_surface: bool,
+        is_opaque: impl Fn(u32) -> bool,
+    ) {
+        let col = self
+            .cubic
+            .get_or_insert_with(|| Box::new(CubicColumn::new()));
+        if track_surface {
+            col.track_cube_opacity(cube_y, &section, is_opaque);
+        }
+        col.cubes.insert(cube_y, section);
+    }
+    /// Removes a loaded cube at `cube_y` from a cubic column, returning it if present.
+    pub fn remove_cubic_section(&mut self, cube_y: i32) -> Option<Arc<Section>> {
+        let col = self.cubic.as_mut()?;
+        col.lit_cubes.remove(&cube_y);
+        col.meshed_cubes.remove(&cube_y);
+        col.dirty_cubes.remove(&cube_y);
+        col.cubes.remove(&cube_y)
+    }
+    /// The section key used by `DirtySections`, `Mesher`, and `Resident`:
+    /// finite columns use `0..sections.len()`; cubic columns use absolute `cube_y = y >> 4`.
+    #[inline(always)]
+    pub fn section_key_for_y(&self, y: i32) -> Option<i32> {
+        if let Some(col) = &self.cubic {
+            (col.layout.min_y()..col.layout.max_y())
+                .contains(&y)
+                .then_some(y >> 4)
+        } else {
+            self.section_index(y).map(|s| s as i32)
+        }
+    }
+    /// World block Y at the bottom of section key `sy`.
+    #[inline(always)]
+    pub fn section_base_y(&self, sy: i32) -> i32 {
+        if self.is_cubic() {
+            sy.wrapping_shl(4)
+        } else {
+            self.min_y + sy * 16
+        }
+    }
+    /// Looks up a section by its section key (`0..len` for finite, absolute `cube_y` for cubic).
+    #[inline(always)]
+    pub fn section_by_key(&self, sy: i32) -> Option<&Arc<Section>> {
+        if let Some(col) = &self.cubic {
+            col.cubes.get(&sy)
+        } else if sy >= 0 {
+            self.sections.get(sy as usize)
+        } else {
+            None
+        }
+    }
+    /// Mutable access to a section by key (`0..len` for finite, absolute `cube_y` for cubic).
+    pub fn section_by_key_mut(&mut self, sy: i32) -> Option<&mut Arc<Section>> {
+        if let Some(col) = &mut self.cubic {
+            col.cubes.get_mut(&sy)
+        } else if sy >= 0 {
+            self.sections.get_mut(sy as usize)
+        } else {
+            None
+        }
+    }
     /// The minimum block Y of the column.
     #[inline(always)]
     pub fn min_y(&self) -> i32 {
@@ -1050,24 +1296,46 @@ impl Chunk {
     /// The column the chunk holds.
     #[inline(always)]
     pub fn layout(&self) -> ColumnLayout {
-        ColumnLayout {
-            min_y: self.min_y,
-            sections: self.sections.len(),
+        if let Some(col) = &self.cubic {
+            col.layout
+        } else {
+            ColumnLayout {
+                min_y: self.min_y,
+                sections: self.sections.len(),
+                cubic: false,
+            }
         }
     }
     /// One above the column's highest block.
     #[inline(always)]
     pub fn max_y(&self) -> i32 {
-        self.min_y + self.sections.len() as i32 * 16
+        if let Some(col) = &self.cubic {
+            col.layout.max_y()
+        } else {
+            self.min_y + self.sections.len() as i32 * 16
+        }
     }
     /// The index of the section holding block `y`, if the column holds it.
     #[inline(always)]
     pub fn section_index(&self, y: i32) -> Option<usize> {
+        if let Some(col) = &self.cubic {
+            let min = col.layout.min_y();
+            let max = col.layout.max_y();
+            return (min..max)
+                .contains(&y)
+                .then_some(((y.wrapping_sub(min)) as u32 >> 4) as usize);
+        }
         let s = (y.wrapping_sub(self.min_y) as u32 >> 4) as usize;
         (s < self.sections.len()).then_some(s)
     }
     #[inline(always)]
     pub fn get(&self, x: i32, y: i32, z: i32) -> u32 {
+        if let Some(col) = &self.cubic {
+            return col
+                .cubes
+                .get(&(y >> 4))
+                .map_or(0, |section| section.get(index(x, y, z)));
+        }
         let s = (y.wrapping_sub(self.min_y) as u32 >> 4) as usize;
         match self.sections.get(s) {
             Some(section) => section.get(index(x, y, z)),
@@ -1087,11 +1355,10 @@ impl Chunk {
         let mut out = Vec::new();
         let (base_x, base_z) = (self.x * 16, self.z * 16);
         let mut values = [0u32; 4096];
-        for (s, section) in self.sections.iter().enumerate() {
+        let mut scan_section = |base_y: i32, section: &Section| {
             if !section.blocks.maybe_has(|v| matches(BlockStateId(v))) {
-                continue;
+                return;
             }
-            let base_y = self.min_y + 16 * s as i32;
             if section.blocks.bits() == 0 {
                 for i in 0..4096i32 {
                     out.push(horizon_core::position::BlockPos::new(
@@ -1100,7 +1367,7 @@ impl Chunk {
                         base_z + ((i >> 4) & 15),
                     ));
                 }
-                continue;
+                return;
             }
             section.unpack(&mut values);
             for (i, &state) in values.iter().enumerate() {
@@ -1112,12 +1379,32 @@ impl Chunk {
                     ));
                 }
             }
+        };
+        if let Some(col) = &self.cubic {
+            for (&cube_y, section) in &col.cubes {
+                scan_section(cube_y << 4, section);
+            }
+        } else {
+            for (s, section) in self.sections.iter().enumerate() {
+                scan_section(self.min_y + 16 * s as i32, section);
+            }
         }
         out
     }
     /// The highest y where `matches`, scanning down. Sections holding only
     /// `skip` are passed over whole: `matches` must be false for it.
     pub fn highest(&self, skip: u32, mut matches: impl FnMut(i32) -> bool) -> Option<i32> {
+        if let Some(col) = &self.cubic {
+            return col
+                .cubes
+                .iter()
+                .rev()
+                .filter(|(_, section)| !section.is_uniform(skip))
+                .find_map(|(&cube_y, _)| {
+                    let base = cube_y << 4;
+                    (base..base + 16).rev().find(|&y| matches(y))
+                });
+        }
         self.sections
             .iter()
             .enumerate()
@@ -1129,6 +1416,31 @@ impl Chunk {
             })
     }
     pub fn set(&mut self, x: i32, y: i32, z: i32, v: u32) -> u32 {
+        if let Some(col) = &mut self.cubic {
+            if !(col.layout.min_y()..col.layout.max_y()).contains(&y) {
+                return v;
+            }
+            let cube_y = y >> 4;
+            let i = index(x, y, z);
+            let sec = col.cubes.entry(cube_y).or_insert_with(shared_empty_section);
+            let previous = if let Some(section) = Arc::get_mut(sec) {
+                section.set(i, v)
+            } else if sec.get(i) == v {
+                return v;
+            } else {
+                Arc::make_mut(sec).set(i, v)
+            };
+            if previous != v {
+                col.dirty_cubes.insert(cube_y);
+                col.opacity.on_opacity_change(
+                    (x & 15) as usize,
+                    y,
+                    (z & 15) as usize,
+                    u8::from(v != 0),
+                );
+            }
+            return previous;
+        }
         let Some(s) = self.section_index(y) else {
             return v;
         };
@@ -1173,6 +1485,27 @@ impl Chunk {
     /// minimum Y.
     /// Sections must change only through `set` once this has been read.
     pub fn world_surface(&self, x: i32, z: i32, air: impl Fn(u32) -> bool) -> i32 {
+        if let Some(col) = &self.cubic {
+            let i = column(x, z);
+            for (&cube_y, section) in col.cubes.iter().rev() {
+                if section.blocks.uniform().is_some_and(&air) {
+                    continue;
+                }
+                let base = cube_y << 4;
+                if let Some(dy) = (0..16)
+                    .rev()
+                    .find(|&dy| !air(section.blocks.get(dy << 8 | i)))
+                {
+                    return base + dy as i32 + 1;
+                }
+            }
+            let top = col.opacity.top_block_y((x & 15) as usize, (z & 15) as usize);
+            return if top == horizon_cubic::NO_HEIGHT {
+                self.min_y
+            } else {
+                top + 1
+            };
+        }
         self.height(&self.surface, x, z, |v| !air(v))
     }
     /// `getHeight(Heightmap.Types.MOTION_BLOCKING, x, z)` (`x`, `z` within
@@ -1180,6 +1513,27 @@ impl Chunk {
     /// blocking block or a fluid), or the column's minimum Y. Kept as
     /// `world_surface` is.
     pub fn motion_blocking(&self, x: i32, z: i32, blocks: impl Fn(u32) -> bool) -> i32 {
+        if let Some(col) = &self.cubic {
+            let i = column(x, z);
+            for (&cube_y, section) in col.cubes.iter().rev() {
+                if section.blocks.uniform().is_some_and(|v| !blocks(v)) {
+                    continue;
+                }
+                let base = cube_y << 4;
+                if let Some(dy) = (0..16)
+                    .rev()
+                    .find(|&dy| blocks(section.blocks.get(dy << 8 | i)))
+                {
+                    return base + dy as i32 + 1;
+                }
+            }
+            let top = col.opacity.top_block_y((x & 15) as usize, (z & 15) as usize);
+            return if top == horizon_cubic::NO_HEIGHT {
+                self.min_y
+            } else {
+                top + 1
+            };
+        }
         self.height(&self.motion_blocking, x, z, blocks)
     }
     /// One column's height in `map`: the whole map built on its first read, a column a write
@@ -1259,6 +1613,15 @@ impl Chunk {
     }
     #[inline(always)]
     pub fn light(&self, x: i32, y: i32, z: i32) -> u8 {
+        if let Some(col) = &self.cubic {
+            return match col.cubes.get(&(y >> 4)) {
+                Some(section) => section.light(index(x, y, z)),
+                None => {
+                    let top = col.opacity.top_block_y((x & 15) as usize, (z & 15) as usize);
+                    if y > top { 0xF0 } else { 0x00 }
+                }
+            };
+        }
         match self.section_at(y) {
             Ok(section) => section.light(index(x, y, z)),
             Err(light) => light,
@@ -1268,6 +1631,12 @@ impl Chunk {
     /// column's sections there: none below them, full sky above.
     #[inline(always)]
     pub fn section_at(&self, y: i32) -> Result<&Section, u8> {
+        if let Some(col) = &self.cubic {
+            return match col.cubes.get(&(y >> 4)) {
+                Some(section) => Ok(section),
+                None => Err(0xF0),
+            };
+        }
         let s = (y.wrapping_sub(self.min_y) as u32 >> 4) as usize;
         if let Some(section) = self.sections.get(s) {
             Ok(section)
@@ -1279,7 +1648,11 @@ impl Chunk {
     }
     /// Heap bytes held by the sections (benchmark accounting).
     pub fn heap_bytes(&self) -> usize {
-        self.sections.iter().map(|s| s.heap_bytes()).sum::<usize>()
+        if let Some(col) = &self.cubic {
+            col.cubes.values().map(|s| s.heap_bytes()).sum()
+        } else {
+            self.sections.iter().map(|s| s.heap_bytes()).sum()
+        }
     }
     /// Adds this column's heap bytes to `census` by what holds them. A
     /// section shared with another column (`share_uniform`, or a copy not yet
@@ -1290,7 +1663,11 @@ impl Chunk {
         seen: &mut crate::fast_hash::FxHashSet<*const Section>,
     ) {
         census.columns += 1;
-        census.sections += self.sections.len();
+        let section_count = self
+            .cubic
+            .as_ref()
+            .map_or(self.sections.len(), |c| c.cubes.len());
+        census.sections += section_count;
         census.column_bytes += std::mem::size_of::<Self>()
             + self.sections.capacity() * std::mem::size_of::<Arc<Section>>();
         census.heightmap_bytes += [&self.surface, &self.motion_blocking]
@@ -1298,7 +1675,13 @@ impl Chunk {
             .filter(|map| map.heights.get().is_some())
             .count()
             * std::mem::size_of::<[i16; 256]>();
-        for section in &self.sections {
+        let sections_iter: Box<dyn Iterator<Item = &Arc<Section>> + '_> =
+            if let Some(col) = &self.cubic {
+                Box::new(col.cubes.values())
+            } else {
+                Box::new(self.sections.iter())
+            };
+        for section in sections_iter {
             if !seen.insert(Arc::as_ptr(section)) {
                 continue;
             }
@@ -1321,6 +1704,22 @@ impl Chunk {
     /// the quart y clamped to the column).
     #[inline(always)]
     pub fn biome(&self, x: i32, y: i32, z: i32) -> u16 {
+        if let Some(col) = &self.cubic {
+            let cube_y = y >> 4;
+            let section = col
+                .cubes
+                .get(&cube_y)
+                .or_else(|| col.cubes.range(..=cube_y).next_back().map(|(_, s)| s))
+                .or_else(|| col.cubes.values().next());
+            let Some(section) = section else {
+                return 0;
+            };
+            let qy = (y & 15) >> 2;
+            return section
+                .biomes
+                .get(((qy << 4) | (((z & 15) >> 2) << 2) | ((x & 15) >> 2)) as usize)
+                as u16;
+        }
         let qy = ((y - self.min_y) >> 2).clamp(0, self.sections.len() as i32 * 4 - 1);
         self.sections[(qy >> 2) as usize]
             .biomes
@@ -1328,6 +1727,17 @@ impl Chunk {
     }
     /// Sets the biome of one quart cell (`qy` counts from the column's bottom).
     pub fn set_biome_cell(&mut self, qx: i32, qy: i32, qz: i32, biome: u16) {
+        if let Some(col) = &mut self.cubic {
+            let world_y = self.min_y + (qy << 2);
+            let cube_y = world_y >> 4;
+            let sec = col.cubes.entry(cube_y).or_insert_with(shared_empty_section);
+            let section = Arc::make_mut(sec);
+            section.biomes.set(
+                ((((world_y & 15) >> 2) << 4) | ((qz & 3) << 2) | (qx & 3)) as usize,
+                u32::from(biome),
+            );
+            return;
+        }
         let section = Arc::make_mut(&mut self.sections[(qy >> 2) as usize]);
         section.biomes.set(
             ((qy & 3) << 4 | (qz & 3) << 2 | (qx & 3)) as usize,

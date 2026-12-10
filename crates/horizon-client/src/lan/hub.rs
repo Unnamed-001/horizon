@@ -3049,7 +3049,11 @@ impl Hub {
                     g.sender.send_many(batch.into_iter().map(|body| match body {
                         Body::Level(j) => {
                             if memory && !protected {
-                                super::handoff::offer(chunks[j]);
+                                if chunks[j].is_cubic() {
+                                    super::handoff::offer_cubic(chunks[j]);
+                                } else {
+                                    super::handoff::offer(chunks[j]);
+                                }
                             }
                             match &mut encoded[j] {
                                 super::Body::Owned(body) => {

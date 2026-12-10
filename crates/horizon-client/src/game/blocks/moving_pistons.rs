@@ -64,6 +64,9 @@ impl Game<'_> {
     }
     /// The section holding the block at `p` (`SectionPos.blockToSection`).
     pub(super) fn section_of(&self, p: [i32; 3]) -> Option<(i32, i32, i32)> {
+        if self.world.shape.is_cubic() {
+            return Some((p[0] >> 4, p[1] >> 4, p[2] >> 4));
+        }
         let y = p[1].checked_sub(self.world.layout().min_y())?;
         Some((p[0] >> 4, y.div_euclid(16), p[2] >> 4))
     }

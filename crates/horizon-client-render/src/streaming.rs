@@ -1022,6 +1022,16 @@ pub struct Streaming {
     immediate_scratch: MeshScratch,
     /// Frames left before nearby sections are meshed synchronously again (`NEARBY_COOLDOWN_FRAMES`).
     nearby_cooldown: immediate_mesh::NearbyCooldown,
+    /// Vertical centre cube coordinate (`player_y >> 4`) for 3D Cubic Chunks streaming.
+    pub center_y: i32,
+    /// Vertical streaming radius in cubes for 3D Cubic Chunks worlds.
+    pub vertical_radius: i32,
+    /// Active 3D Cubic Chunks generator (present only for cubic worlds).
+    cubic_gen: Option<Arc<crate::cubic_world::CubicTerrainGenerator>>,
+    /// Individual 3D cube keys newly loaded/lit since the last tick (for integrated server handoff).
+    cubic_loaded_sections: Vec<(i32, i32, i32)>,
+    /// Individual 3D cube keys unloaded vertically since the last render frame.
+    cubic_unloaded_sections: Vec<(i32, i32, i32)>,
 }
 /// Snapshot only after a scan found no missing candidates. Public range fields
 /// and `World::chunks` can change without going through Streaming, so compare
@@ -1605,7 +1615,72 @@ impl Streaming {
             immediate_faces: None,
             immediate_scratch: MeshScratch::default(),
             nearby_cooldown: Default::default(),
+            center_y: 4,
+            vertical_radius: crate::cubic_world::DEFAULT_VERTICAL_VIEW_DISTANCE,
+            cubic_gen: None,
+            cubic_loaded_sections: Vec::new(),
+            cubic_unloaded_sections: Vec::new(),
         }
+    }
+    /// Attach the 3D Cubic Chunks generator so vertical cube streaming runs every frame.
+    pub fn set_cubic_generator(&mut self, generator: Arc<crate::cubic_world::CubicTerrainGenerator>) {
+        self.cubic_gen = Some(generator);
+    }
+    /// The active 3D Cubic Chunks generator, if this streamer serves a cubic world.
+    pub fn cubic_generator(&self) -> Option<&Arc<crate::cubic_world::CubicTerrainGenerator>> {
+        self.cubic_gen.as_ref()
+    }
+    /// The 3D Cubic Chunks save store, if this streamer serves a cubic world.
+    pub fn cubic_save_store(&self) -> Option<&Arc<crate::cubic_world::CubicSaveStore>> {
+        self.cubic_gen.as_ref().and_then(|g| g.save_store())
+    }
+    /// Takes 3D section keys newly loaded/lit vertically (for integrated server handoff).
+    pub fn take_loaded_cubic_sections(&mut self) -> Vec<(i32, i32, i32)> {
+        std::mem::take(&mut self.cubic_loaded_sections)
+    }
+    /// Takes 3D section keys unloaded vertically so the renderer can free their GPU meshes.
+    pub fn take_unloaded_sections(&mut self) -> Vec<(i32, i32, i32)> {
+        std::mem::take(&mut self.cubic_unloaded_sections)
+    }
+    /// Synchronously ensures a small 3D neighborhood around `(center_chunk, center_cube_y)`
+    /// is loaded and lit so a newly spawned player stands on solid ground immediately.
+    pub fn prime_cubic_area(
+        &mut self,
+        world: &mut World,
+        center_chunk: (i32, i32),
+        center_cube_y: i32,
+        radius_xz: i32,
+        radius_y: i32,
+    ) {
+        let Some(gen_arc) = self.cubic_gen.clone() else {
+            return;
+        };
+        for dz in -radius_xz..=radius_xz {
+            for dx in -radius_xz..=radius_xz {
+                let key = (center_chunk.0 + dx, center_chunk.1 + dz);
+                if !world.chunks.contains_key(&key) {
+                    let chunk = gen_arc
+                        .load(key.0, key.1)
+                        .unwrap_or_else(|| Chunk::empty_cubic_with_layout(key.0, key.1, world.layout()));
+                    world.chunks.insert(key, Arc::new(chunk));
+                    self.lit.insert(key);
+                    self.decorated.insert(key);
+                }
+            }
+        }
+        let total = ((radius_xz * 2 + 1) * (radius_xz * 2 + 1) * (radius_y * 2 + 1)).max(1) as usize;
+        let (loaded, unloaded) = crate::cubic_world::step_cubic_vertical_streaming(
+            world,
+            &gen_arc,
+            &self.light_tables,
+            center_chunk,
+            center_cube_y,
+            radius_xz,
+            radius_y,
+            total,
+        );
+        self.cubic_loaded_sections.extend(loaded);
+        self.cubic_unloaded_sections.extend(unloaded);
     }
     /// Shares generation resources, but gives distant work its own worker state.
     pub fn lod_source(&self) -> Arc<dyn LodSource> {
@@ -1633,6 +1708,23 @@ impl Streaming {
     /// The resident sections `LevelExtractor.allChanged` queues again. An
     /// unlit column will queue itself when its light job completes.
     fn mark_loaded_sections_dirty(world: &mut World, lit: &FxHashSet<(i32, i32)>) {
+        if world.shape.is_cubic() {
+            let mut keys = Vec::new();
+            for (&(x, z), chunk) in &world.chunks {
+                if !lit.contains(&(x, z)) {
+                    continue;
+                }
+                if let Some(col) = &chunk.cubic {
+                    for &cy in col.cubes.keys() {
+                        keys.push((x, cy, z));
+                    }
+                }
+            }
+            for key in keys {
+                world.dirty_sections.insert(key);
+            }
+            return;
+        }
         let mask = SectionMask::below(world.layout().sections());
         for &(x, z) in world.chunks.keys() {
             if !lit.contains(&(x, z)) {
@@ -1648,9 +1740,34 @@ impl Streaming {
         let key = (chunk.x, chunk.z);
         self.lighting.remove(&key);
         self.light_snapshots.remove(&key);
+        let cubic_ys: Option<Vec<i32>> = chunk
+            .cubic
+            .as_ref()
+            .map(|c| c.cubes.keys().copied().collect());
         world.chunks.insert(key, Arc::new(chunk));
         self.lit.insert(key);
         self.generated_total += 1;
+        if let Some(ys) = cubic_ys {
+            for cy in ys {
+                world.dirty_sections.insert((key.0, cy, key.1));
+                for dz in -1..=1 {
+                    for dx in -1..=1 {
+                        if dx == 0 && dz == 0 {
+                            continue;
+                        }
+                        let n = (key.0 + dx, key.1 + dz);
+                        if world
+                            .chunks
+                            .get(&n)
+                            .is_some_and(|c| c.section_by_key(cy).is_some())
+                        {
+                            world.dirty_sections.insert((n.0, cy, n.1));
+                        }
+                    }
+                }
+            }
+            return;
+        }
         let mask = SectionMask::below(world.layout().sections());
         for dz in -1..=1 {
             for dx in -1..=1 {
@@ -1672,6 +1789,30 @@ impl Streaming {
     /// right, which matters where the neighbours this light needs aren't all
     /// here).
     pub fn replace_remote(&mut self, world: &mut World, chunk: Chunk) {
+        if chunk.is_cubic() || world.shape.is_cubic() {
+            let key = (chunk.x, chunk.z);
+            if world.chunks.contains_key(&key) {
+                let mut added_ys = Vec::new();
+                if let Some(incoming) = chunk.cubic {
+                    world.chunks.mutate_chunk(key, |existing| {
+                        let existing = Arc::make_mut(existing);
+                        if let Some(col) = existing.cubic.as_mut() {
+                            col.opacity = incoming.opacity;
+                        }
+                        for (cy, sec) in incoming.cubes {
+                            existing.insert_cubic_section(cy, sec, false);
+                            added_ys.push(cy);
+                        }
+                    });
+                }
+                self.lit.insert(key);
+                for cy in added_ys {
+                    world.dirty_sections.insert((key.0, cy, key.1));
+                }
+                return;
+            }
+            return self.insert_remote(world, chunk);
+        }
         let key = (chunk.x, chunk.z);
         let Some(old) = world.chunks.get(&key).cloned() else {
             return self.insert_remote(world, chunk);
@@ -1890,11 +2031,23 @@ impl Streaming {
         let new = self.dropped_new.remove(&key) || chunk.generated;
         world.loaded_chunks.push((key.0, key.1, new));
         chunk.dynamic_pending = self.light_tables.holds_dynamic(&chunk);
+        let cubic = chunk.is_cubic();
+        let loaded_cubes: Vec<i32> = chunk
+            .cubic
+            .as_ref()
+            .map(|c| c.cubes.keys().copied().collect())
+            .unwrap_or_default();
         world.chunks.insert(key, Arc::new(chunk));
         if loaded {
             self.lit.insert(key);
-            for sy in 0..world.layout().sections() as i32 {
-                world.dirty_sections.insert((key.0, sy, key.1));
+            if cubic {
+                for cy in loaded_cubes {
+                    world.dirty_sections.insert((key.0, cy, key.1));
+                }
+            } else {
+                for sy in 0..world.layout().sections() as i32 {
+                    world.dirty_sections.insert((key.0, sy, key.1));
+                }
             }
         }
         for dz in -1..=1 {
@@ -2602,6 +2755,32 @@ impl Streaming {
             }
         }
         hz_laps.lap("st_light");
+        // Vertical 3D cube streaming for Cubic Chunks worlds: generate/load cubes
+        // within `[center_y - vertical_radius ..= center_y + vertical_radius]`, light
+        // them in 3D, mark them dirty for meshing, and unload/save distant cubes.
+        if world.shape.is_cubic()
+            && let Some(cubic_gen) = self.cubic_gen.clone()
+        {
+            let (loaded_cubes, unloaded_cubes) =
+                crate::cubic_world::step_cubic_vertical_streaming(
+                    world,
+                    &cubic_gen,
+                    &self.light_tables,
+                    self.center,
+                    self.center_y,
+                    self.radius,
+                    self.vertical_radius,
+                    128,
+                );
+            for key in &unloaded_cubes {
+                self.meshing.remove(key);
+                self.compile_started.remove(key);
+                self.waiting.remove(key);
+                world.dirty_sections.remove(*key);
+            }
+            self.cubic_loaded_sections.extend(loaded_cubes);
+            self.cubic_unloaded_sections.extend(unloaded_cubes);
+        }
         // A server draws nothing: its sections are never meshed.
         if !self.mesh {
             world.dirty_sections.clear();
@@ -2652,6 +2831,96 @@ impl Streaming {
         // low frame rate at a wide distance), meshing on held gigabytes of
         // them until the system swapped.
         let room = (self.workers * 32).saturating_sub(self.meshing.len() + self.upload_backlog);
+        if world.shape.is_cubic() {
+            // Cubic 3D meshing path: drain arbitrary 32-bit `cube_y` entries sorted by 3D distance.
+            if room > 0 && !world.dirty_sections.is_empty() {
+                let all_dirty = world.dirty_sections.all_entries();
+                let ranges = Ranges {
+                    center: self.center,
+                    radius: self.radius,
+                    extra: &self.extra,
+                    forced: &self.forced,
+                    cover: ExtraCover::current(&self.cover, &self.extra, self.cover_current),
+                    forced_cover: self.forced_cover.as_ref().filter(|_| self.cover_current),
+                    band: self.band.as_ref(),
+                };
+                let mut cubic_candidates: Vec<(i64, (i32, i32, i32))> = Vec::new();
+                for (x, sy, z) in all_dirty {
+                    let has_cube = world
+                        .chunks
+                        .get(&(x, z))
+                        .is_some_and(|c| c.section_by_key(sy).is_some());
+                    if !has_cube {
+                        world.dirty_sections.remove((x, sy, z));
+                        continue;
+                    }
+                    if !ranges.in_view(x, z) {
+                        world.dirty_sections.remove((x, sy, z));
+                        self.waiting.insert((x, sy, z));
+                        continue;
+                    }
+                    if !(-1..=1).all(|dz| {
+                        (-1..=1).all(|dx| world.chunks.contains_key(&(x + dx, z + dz)))
+                    }) {
+                        continue;
+                    }
+                    let dx = i64::from(x - self.center.0);
+                    let dy = i64::from(sy - self.center_y);
+                    let dz = i64::from(z - self.center.1);
+                    let dist3 = dx * dx + dy * dy + dz * dz;
+                    cubic_candidates.push((dist3, (x, sy, z)));
+                }
+                hz_laps.lap("st_candidates");
+                if !cubic_candidates.is_empty() {
+                    cubic_candidates.sort_unstable_by_key(|&(d, _)| d);
+                    cubic_candidates.truncate(room);
+                    let settings = self.mesh_settings();
+                    let mut batch = std::mem::take(&mut self.mesh_jobs_scratch);
+                    let mut regions: FxHashMap<(i32, i32), Arc<Region>> = FxHashMap::default();
+                    let mut submitted = 0usize;
+                    for (dist3, (x, sy, z)) in cubic_candidates {
+                        let region = if let Some(r) = regions.get(&(x, z)) {
+                            Arc::clone(r)
+                        } else if let Some(r) = Self::region(world, x, z) {
+                            regions.insert((x, z), Arc::clone(&r));
+                            r
+                        } else {
+                            continue;
+                        };
+                        world.dirty_sections.remove((x, sy, z));
+                        self.meshed.insert((x, z));
+                        self.sequence += 1;
+                        self.order += 1;
+                        self.meshing.insert((x, sy, z), self.sequence);
+                        batch.push(Queued {
+                            priority: dist3 * 4,
+                            at: Some((x, z)),
+                            bias: 0,
+                            order: self.order,
+                            job: Job::Mesh(x, sy, z, region, self.sequence, settings.clone()),
+                        });
+                        submitted += 1;
+                    }
+                    if !batch.is_empty() {
+                        self.shared.queue.lock().unwrap().extend(batch.drain(..));
+                    }
+                    self.mesh_jobs_scratch = batch;
+                    if submitted > 1 {
+                        self.jobs.notify_all();
+                    } else if submitted == 1 {
+                        self.jobs.notify();
+                    }
+                }
+            } else {
+                hz_laps.lap("st_candidates");
+            }
+            self.cover_current = false;
+            self.light_scratch = light;
+            self.gone_scratch = gone;
+            self.mesh_candidates_scratch = candidates;
+            self.mesh_columns_scratch = columns;
+            return (uploads, removed);
+        }
         // Column by column: skip scanning dirty columns entirely when no mesh
         // room is available or nothing is dirty.
         if room > 0 && !world.dirty_sections.is_empty() {
@@ -2772,7 +3041,7 @@ impl Streaming {
         if positions.is_empty() {
             return;
         }
-        let positions = if positions.len() > INLINE_RELIGHT_MAX {
+        let positions = if !world.shape.is_cubic() && positions.len() > INLINE_RELIGHT_MAX {
             self.relight_on_workers(world, positions)
         } else {
             positions
@@ -2863,7 +3132,15 @@ impl Streaming {
     fn mark_light_changes(world: &mut World, changed: &LightChanges) {
         for (x, sy, z) in changed.sections() {
             world.modified.insert((x, z));
-            if let Some(log) = &mut world.light_log {
+            if let Some(chunk) = world.chunks.get_mut(&(x, z))
+                && let Some(col) = Arc::make_mut(chunk).cubic.as_mut()
+            {
+                col.dirty_cubes.insert(sy);
+            }
+            if !world.shape.is_cubic()
+                && sy >= 0
+                && let Some(log) = &mut world.light_log
+            {
                 log.entry((x, z)).or_default().insert(sy as usize);
             }
         }
@@ -3951,7 +4228,10 @@ fn forget_pending_sections(
     sections: i32,
 ) {
     let lookups = gone.len().saturating_mul(sections.max(0) as usize);
-    if lookups > meshing.len() + compile_started.len() + waiting.len() {
+    if sections <= 0
+        || sections > SectionMask::CAPACITY as i32
+        || lookups > meshing.len() + compile_started.len() + waiting.len()
+    {
         let kept = |&(x, _, z): &(i32, i32, i32)| !gone.contains(&(x, z));
         meshing.retain(|k, _| kept(k));
         compile_started.retain(|k, _| kept(k));

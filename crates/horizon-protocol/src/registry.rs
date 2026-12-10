@@ -378,8 +378,12 @@ pub struct DimensionType {
 }
 impl DimensionType {
     /// `DimensionType.MIN_Y`, `MAX_Y` and `MIN_HEIGHT`: a type's `min_y` and
-    /// `height` are multiples of 16, at least 16 high, inside -2032..=2031.
+    /// `height` are multiples of 16, at least 16 high, inside -2032..=2031
+    /// (or Horizon's 3D Cubic Chunks range `-536_870_912..+536_870_912`).
     pub fn valid_shape(min_y: i32, height: i32) -> bool {
+        if min_y == -(1 << 29) && height == (1 << 30) {
+            return true;
+        }
         min_y % 16 == 0
             && height % 16 == 0
             && height >= 16

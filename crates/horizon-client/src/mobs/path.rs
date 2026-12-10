@@ -1008,7 +1008,12 @@ impl<'a, 'w> Finder<'a, 'w> {
                 start_y = (p.y + 0.5).floor() as i32;
             } else {
                 let mut y = (p.y + 1.0).floor() as i32;
-                while y > self.w.world.bottom_y() {
+                let floor = if self.w.world.shape.is_cubic() {
+                    self.w.world.bottom_y().max(y.saturating_sub(256))
+                } else {
+                    self.w.world.bottom_y()
+                };
+                while y > floor {
                     start_y = y;
                     y -= 1;
                     let s = self.block(bx, y, bz);
@@ -1203,7 +1208,12 @@ impl<'a, 'w> Finder<'a, 'w> {
         mut best: Option<u32>,
     ) -> Option<u32> {
         y -= 1;
-        while y > self.w.world.bottom_y() {
+        let floor = if self.w.world.shape.is_cubic() {
+            self.w.world.bottom_y().max(y.saturating_sub(256))
+        } else {
+            self.w.world.bottom_y()
+        };
+        while y > floor {
             let t = self.cached(x, y, z);
             if t != PathType::Water {
                 return best;

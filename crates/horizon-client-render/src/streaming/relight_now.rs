@@ -43,10 +43,30 @@ impl Streaming {
             world.modified.insert((x, z));
         }
         if first {
-            for dz in -1..=1 {
-                for dx in -1..=1 {
-                    for sy in 0..world.layout().sections() as i32 {
-                        world.dirty_sections.insert((x + dx, sy, z + dz));
+            if world.shape.is_cubic() {
+                let mut keys = Vec::new();
+                for dz in -1..=1 {
+                    for dx in -1..=1 {
+                        if let Some(col) = world
+                            .chunks
+                            .get(&(x + dx, z + dz))
+                            .and_then(|c| c.cubic.as_ref())
+                        {
+                            for &cy in col.cubes.keys() {
+                                keys.push((x + dx, cy, z + dz));
+                            }
+                        }
+                    }
+                }
+                for key in keys {
+                    world.dirty_sections.insert(key);
+                }
+            } else {
+                for dz in -1..=1 {
+                    for dx in -1..=1 {
+                        for sy in 0..world.layout().sections() as i32 {
+                            world.dirty_sections.insert((x + dx, sy, z + dz));
+                        }
                     }
                 }
             }

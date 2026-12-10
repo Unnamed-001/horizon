@@ -552,18 +552,27 @@ impl Game<'_> {
             if !levels.block_ticking_at(cx * 16, cz * 16) {
                 continue;
             }
-            for (si, section) in chunk.sections.iter().enumerate() {
+            let mut scan = |base_y: i32, section: &horizon_client::chunk::Section| {
                 if !section.blocks.maybe_has(is_conduit) {
-                    continue;
+                    return;
                 }
                 for i in 0..4096 {
                     if is_conduit(section.get(i)) {
                         found.push([
                             cx * 16 + (i & 15) as i32,
-                            self.world.bottom_y() + si as i32 * 16 + (i >> 8) as i32,
+                            base_y + (i >> 8) as i32,
                             cz * 16 + ((i >> 4) & 15) as i32,
                         ]);
                     }
+                }
+            };
+            if let Some(col) = &chunk.cubic {
+                for (&cy, section) in &col.cubes {
+                    scan(cy << 4, section);
+                }
+            } else {
+                for (si, section) in chunk.sections.iter().enumerate() {
+                    scan(self.world.bottom_y() + si as i32 * 16, section);
                 }
             }
         }

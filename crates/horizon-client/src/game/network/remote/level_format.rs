@@ -62,14 +62,24 @@ impl Remote {
         let dimension = self.registries.dimension(spawn.dimension_type);
         // The server's dimension type gives the level's shape, and its
         // chunks the shape's column.
-        let shape = LevelShape::new(
-            dimension.min_y,
-            dimension.height,
-            dimension.logical_height,
-            dimension.has_skylight,
-            dimension.has_ceiling,
-        )
-        .unwrap_or_else(|_| Dim::from_id(&dimension.name).shape());
+        let shape = if dimension.min_y == horizon_client::chunk::CUBIC_MIN_Y
+            && dimension.height == horizon_client::chunk::CUBIC_HEIGHT
+        {
+            LevelShape::CUBIC_OVERWORLD
+        } else if dimension.min_y == horizon_client::chunk::EXTENDED_MIN_Y
+            && dimension.height == horizon_client::chunk::EXTENDED_HEIGHT
+        {
+            LevelShape::EXTENDED_OVERWORLD
+        } else {
+            LevelShape::new(
+                dimension.min_y,
+                dimension.height,
+                dimension.logical_height,
+                dimension.has_skylight,
+                dimension.has_ceiling,
+            )
+            .unwrap_or_else(|_| Dim::from_id(&dimension.name).shape())
+        };
         let chunk_format = Arc::new(
             self.chunk_format
                 .with_dimension(&dimension)

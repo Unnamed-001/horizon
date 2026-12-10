@@ -97,8 +97,8 @@ fn motion_blocking_leaves(
     from: i32,
     leaves: bool,
 ) -> i32 {
-    let mut y = from.min(world.top_y() - 1);
-    while y > world.bottom_y() {
+    let top = from.min(world.top_y() - 1);
+    let blocks_at = |y: i32| {
         let f = facts.get(world.block(x, y, z));
         // #minecraft:leaves block motion, but MOTION_BLOCKING_NO_LEAVES skips them
         // (their water still counts).
@@ -107,7 +107,30 @@ fn motion_blocking_leaves(
         } else {
             f.full_collision
         };
-        if blocks || f.fluid != Fluid::None {
+        blocks || f.fluid != Fluid::None
+    };
+    if world.shape.is_cubic() {
+        if let Some(chunk) = world.chunks.get(&(x >> 4, z >> 4))
+            && let Some(col) = &chunk.cubic
+        {
+            for (&cube_y, section) in col.cubes.range(..=(top >> 4)).rev() {
+                if section.blocks.uniform() == Some(world.air.0) {
+                    continue;
+                }
+                let base = cube_y << 4;
+                let hi = (base + 15).min(top);
+                for y in (base..=hi).rev() {
+                    if blocks_at(y) {
+                        return y + 1;
+                    }
+                }
+            }
+        }
+        return world.bottom_y();
+    }
+    let mut y = top;
+    while y > world.bottom_y() {
+        if blocks_at(y) {
             return y + 1;
         }
         y -= 1;

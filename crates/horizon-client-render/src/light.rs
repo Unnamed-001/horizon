@@ -143,6 +143,15 @@ impl LightTables {
         self.info = info;
         self.block_masks = block_masks;
     }
+    /// Whether `state` is a solid sky-occluding block (`dampening >= 15`), used by
+    /// Cubic Chunks' persistent `ServerHeightMap` opacity index so leaves, water,
+    /// glass, torches and flowers don't cast false solid column shadows.
+    #[inline(always)]
+    pub fn is_opaque_state(&self, state: u32) -> bool {
+        self.cells
+            .get(state as usize)
+            .is_some_and(|c| c.dampening >= 15)
+    }
     /// Full tables with the vanilla occlusion shapes from `occlusion.nbt`.
     pub fn load(root: &Path, registry: &BlockRegistry, facts: &BlockFacts) -> crate::Result<Self> {
         use horizon_world::{collision::CachedCollisionRegistry, registry::BlockTableFile};
@@ -237,6 +246,21 @@ impl LightTables {
         };
         tables.rebuild_cache();
         tables
+    }
+    /// Simple dampening/emission light tables for unit tests in other modules.
+    #[cfg(test)]
+    pub(crate) fn from_dampening_and_emission(pairs: &[(u8, u8)]) -> Self {
+        let cells = pairs
+            .iter()
+            .map(|&(dampening, emission)| Cell {
+                dampening: dampening.min(15),
+                emission: emission.min(15),
+                dynamic: false,
+                shaped: false,
+                faces: [EMPTY; 6],
+            })
+            .collect();
+        Self::from_parts(cells, vec![false, true, true, true], 2)
     }
     /// `LightEngine.shapeOccludes(from, to, direction)`.
     #[inline]
@@ -832,6 +856,337 @@ fn light_chunk_with_scratch(
     result
 }
 
+/// Blocks directly below an overhead obstacle (floating island / roof) that stay
+/// in full shadow umbra before angular sky light begins recovering in open air.
+pub const CUBIC_SHADOW_UMBRA: i32 = 24;
+/// Vertical span over which sky light smoothly recovers from `0` to `15` below
+/// an overhead obstacle in open air (cone of darkness / penumbra). By
+/// `CUBIC_SHADOW_UMBRA + CUBIC_SHADOW_PENUMBRA` (= 104 blocks) of clear air below
+/// a floating island, full daylight returns so high sky islands never plunge the
+/// ground far below into darkness.
+pub const CUBIC_SHADOW_PENUMBRA: i32 = 80;
+
+/// Ambient sky light level recovered `clearance` blocks of open air below an
+/// overhead obstacle (umbra core -> conical penumbra -> full daylight).
+#[inline]
+pub const fn cubic_sky_penumbra(clearance: i32) -> u8 {
+    if clearance <= CUBIC_SHADOW_UMBRA {
+        0
+    } else if clearance >= CUBIC_SHADOW_UMBRA + CUBIC_SHADOW_PENUMBRA {
+        15
+    } else {
+        (((clearance - CUBIC_SHADOW_UMBRA) * 15) / CUBIC_SHADOW_PENUMBRA) as u8
+    }
+}
+
+/// Checks whether `(x, y, z)` inside the `48×48×48` cubic lighting buffer is in
+/// horizontally open air (such as beneath a floating sky island) rather than
+/// enclosed inside a narrow underground shaft or cave.
+#[inline]
+fn cubic_buffer_open_air(states: &[u16], present: &[bool], x: usize, y: usize, z: usize) -> bool {
+    const OFF: [(isize, isize); 8] = [
+        (-4, 0),
+        (4, 0),
+        (0, -4),
+        (0, 4),
+        (-4, -4),
+        (4, -4),
+        (-4, 4),
+        (4, 4),
+    ];
+    let y_off = y * (W * W);
+    let mut open = 0u32;
+    let mut sampled = 0u32;
+    for (ox, oz) in OFF {
+        let nx = (x as isize + ox).clamp(0, (W - 1) as isize) as usize;
+        let nz = (z as isize + oz).clamp(0, (W - 1) as isize) as usize;
+        let ncol = nz * W + nx;
+        if !present[ncol] {
+            continue;
+        }
+        sampled += 1;
+        if (states[y_off + ncol] & 0xF) < 15 {
+            open += 1;
+        }
+    }
+    sampled > 0 && open * 8 >= sampled * 5
+}
+
+/// Computes block and sky light for a single `16×16×16` cube at `cube_y` using its
+/// `3×3×3` loaded cube neighborhood (`48×48×48` buffer) and each column's persistent
+/// `ServerHeightMap` opacity index with bounded conical shadows (umbra + penumbra)
+/// so high floating islands cast finite shadows instead of infinite dark columns.
+pub fn light_cubic_cube(
+    region: &[[Option<&Chunk>; 3]; 3],
+    cube_y: i32,
+    tables: &LightTables,
+    sky_light: bool,
+) -> Light {
+    let mut scratch = take_scratch();
+    let lit = light_cubic_cube_with_scratch(region, cube_y, tables, sky_light, &mut scratch);
+    give_scratch(scratch);
+    lit
+}
+
+fn light_cubic_cube_with_scratch(
+    region: &[[Option<&Chunk>; 3]; 3],
+    cube_y: i32,
+    tables: &LightTables,
+    sky_light: bool,
+    scratch: &mut LightScratch,
+) -> Light {
+    const H: usize = 48;
+    const TOTAL: usize = W * W * H;
+    const Y_SHIFT: u32 = 12;
+    const Z_SHIFT: u32 = 6;
+    const Y_STEP: u32 = 1 << Y_SHIFT;
+    const Z_STEP: u32 = 1 << Z_SHIFT;
+    const X_STEP: u32 = 1;
+    let pack_pos = |x: usize, y: usize, z: usize| -> u32 {
+        ((y as u32) << Y_SHIFT) | ((z as u32) << Z_SHIFT) | (x as u32)
+    };
+
+    scratch.states.clear();
+    scratch.states.resize(TOTAL, 0);
+    scratch.sky.clear();
+    scratch.sky.resize(TOTAL, 0);
+    scratch.block.clear();
+    scratch.block.resize(TOTAL, 0);
+    scratch.clear_queues();
+
+    let states = &mut scratch.states[..TOTAL];
+    let sky = &mut scratch.sky[..TOTAL];
+    let block = &mut scratch.block[..TOTAL];
+    let queue = &mut scratch.queue;
+    let sky_queue = &mut scratch.sky_queue;
+    let section_scratch = &mut scratch.section;
+
+    for (dz, row) in region.iter().enumerate() {
+        let z_base = dz * 16;
+        for (dx, chunk) in row.iter().enumerate() {
+            let Some(chunk) = chunk else { continue };
+            let x_base = dx * 16;
+            for dy in 0..3usize {
+                let target_cy = cube_y + dy as i32 - 1;
+                let Some(section) = chunk.section_by_key(target_cy) else {
+                    continue;
+                };
+                if section.is_uniform(0) {
+                    continue;
+                }
+                let at = At {
+                    x: x_base,
+                    y: dy * 16,
+                    z: z_base,
+                    dynamic: &chunk.dynamic_emission,
+                };
+                states_of(section, tables, at, states, block, queue, section_scratch);
+            }
+        }
+    }
+
+    scratch.present.resize(W * W, false);
+    for z in 0..W {
+        for x in 0..W {
+            scratch.present[z * W + x] = region[z / 16][x / 16].is_some();
+        }
+    }
+    let present = &scratch.present[..W * W];
+    let base_y = (cube_y - 1).wrapping_shl(4);
+
+    if sky_light {
+        for z in 0..W {
+            for x in 0..W {
+                let col = z * W + x;
+                let Some(chunk) = region[z / 16][x / 16] else {
+                    continue;
+                };
+                // If the cube above (`cube_y + 1`, local `y = 32..48`) is loaded, start
+                // tracing at `y = 47` using its real blocks and query `ServerHeightMap`
+                // strictly above `y = 47`. If `cube_y + 1` is unloaded, query
+                // `ServerHeightMap` strictly above `cube_y` (`y = 31`) so unloaded
+                // floating islands immediately above the vertical view edge still cast
+                // their exact bounded shadow cone!
+                let upper_loaded = chunk.section_by_key(cube_y + 1).is_some();
+                let start_y = if upper_loaded { H - 1 } else { 31 };
+                let top_world_y = base_y + start_y as i32;
+                let ceiling_above = chunk
+                    .cubic
+                    .as_ref()
+                    .map_or(horizon_cubic::NO_HEIGHT, |c| {
+                        c.opacity.lowest_opaque_above(x & 15, z & 15, top_world_y)
+                    });
+                let mut last_opaque_y = ceiling_above;
+                let mut cur_sky: u8 = if ceiling_above == horizon_cubic::NO_HEIGHT {
+                    15
+                } else {
+                    let clearance = ceiling_above - top_world_y;
+                    if clearance > CUBIC_SHADOW_UMBRA
+                        && cubic_buffer_open_air(states, present, x, start_y, z)
+                    {
+                        cubic_sky_penumbra(clearance)
+                    } else {
+                        0
+                    }
+                };
+                if !upper_loaded {
+                    for y in 32..H {
+                        sky[y * (W * W) + col] = cur_sky;
+                    }
+                }
+
+                // Trace sky light straight down through the column, honoring edge
+                // occlusion, translucent dampening (leaves/water = -1), lossless
+                // downward air travel, and conical penumbra recovery beneath high islands.
+                for y in (0..=start_y).rev() {
+                    let p = y * (W * W) + col;
+                    let to = states[p];
+                    let damp = (to & 0xF) as u8;
+                    let world_y = base_y + y as i32;
+                    let occluded =
+                        y < start_y && tables.packed_edge_occluded(states[p + W * W], to);
+                    if damp >= 15 {
+                        cur_sky = 0;
+                        last_opaque_y = world_y;
+                    } else if occluded {
+                        cur_sky = 0;
+                    } else if damp > 0 {
+                        cur_sky = cur_sky.saturating_sub(damp);
+                    } else if cur_sky < 15 && last_opaque_y != horizon_cubic::NO_HEIGHT {
+                        let clearance = last_opaque_y - world_y;
+                        if clearance > CUBIC_SHADOW_UMBRA
+                            && cubic_buffer_open_air(states, present, x, y, z)
+                        {
+                            cur_sky = cur_sky.max(cubic_sky_penumbra(clearance));
+                        }
+                    }
+                    sky[p] = cur_sky;
+                }
+            }
+        }
+
+        // Seed horizontal/vertical sky BFS from every sky > 1 cell bordering a darker cell.
+        for y in 0..H {
+            let y_off = y * (W * W);
+            for z in 0..W {
+                for x in 0..W {
+                    let col = z * W + x;
+                    if !present[col] {
+                        continue;
+                    }
+                    let p = y_off + col;
+                    let s = sky[p];
+                    if s <= 1 {
+                        continue;
+                    }
+                    let thresh = s - 1;
+                    let borders_dark = (y > 0 && sky[p - W * W] < s)
+                        || (y + 1 < H && sky[p + W * W] < thresh)
+                        || (x > 0 && present[col - 1] && sky[p - 1] < thresh)
+                        || (x + 1 < W && present[col + 1] && sky[p + 1] < thresh)
+                        || (z > 0 && present[col - W] && sky[p - W] < thresh)
+                        || (z + 1 < W && present[col + W] && sky[p + W] < thresh);
+                    if borders_dark {
+                        sky_queue.push(pack_pos(x, y, z));
+                    }
+                }
+            }
+        }
+    }
+
+    for entry in queue.iter_mut() {
+        let p = *entry as usize;
+        let y = p / (W * W);
+        let col = p % (W * W);
+        let z = col / W;
+        let x = col % W;
+        *entry = pack_pos(x, y, z);
+    }
+
+    let block_masks = &tables.block_masks;
+    let types = tables.types;
+    let spread = |light: &mut [u8], queue: &mut Vec<u32>, is_sky: bool| {
+        let mut head = 0;
+        while head < queue.len() {
+            let entry = queue[head];
+            head += 1;
+            let x = (entry & 63) as usize;
+            let z = ((entry >> Z_SHIFT) & 63) as usize;
+            let y = (entry >> Y_SHIFT) as usize;
+            let col = z * W + x;
+            let p = y * (W * W) + col;
+            let level = light[p];
+            if level <= 1 {
+                continue;
+            }
+            let min_threshold = level - 1;
+            let from = states[p];
+            let from_row = (from >> 4) as usize * types;
+
+            macro_rules! step_neighbour {
+                ($d:expr, $q:expr, $next_entry:expr) => {{
+                    let q = $q;
+                    let cur = light[q];
+                    let to = states[q];
+                    let raw_damp = (to & 0xF) as u8;
+                    // Full sky light moving straight down through transparent air loses 0.
+                    let damp = if is_sky && $d == 0 && level == 15 && raw_damp == 0 {
+                        0u8
+                    } else {
+                        raw_damp.max(1)
+                    };
+                    if (damp == 0 && cur < level) || (damp > 0 && cur < min_threshold && level > cur + damp) {
+                        let new_level = level - damp;
+                        if (from | to) < 16
+                            || block_masks[from_row + (to >> 4) as usize] & (1 << $d) == 0
+                        {
+                            light[q] = new_level;
+                            if new_level > 1 {
+                                queue.push($next_entry);
+                            }
+                        }
+                    }
+                }};
+            }
+            if y > 0 {
+                step_neighbour!(0, p - W * W, entry - Y_STEP);
+            }
+            if y + 1 < H {
+                step_neighbour!(1, p + W * W, entry + Y_STEP);
+            }
+            if z > 0 && present[col - W] {
+                step_neighbour!(2, p - W, entry - Z_STEP);
+            }
+            if z + 1 < W && present[col + W] {
+                step_neighbour!(3, p + W, entry + Z_STEP);
+            }
+            if x > 0 && present[col - 1] {
+                step_neighbour!(4, p - 1, entry - X_STEP);
+            }
+            if x + 1 < W && present[col + 1] {
+                step_neighbour!(5, p + 1, entry + X_STEP);
+            }
+        }
+    };
+    spread(sky, sky_queue, true);
+    spread(block, queue, false);
+
+    let mut data = [0u8; 4096];
+    for ly in 0..16usize {
+        let y_off = (16 + ly) * (W * W);
+        for lz in 0..16usize {
+            let p_row = y_off + (16 + lz) * W + 16;
+            let out_row = (ly << 8) | (lz << 4);
+            for lx in 0..16usize {
+                let p = p_row + lx;
+                data[out_row + lx] = (sky[p] << 4) | block[p];
+            }
+        }
+    }
+    scratch.clear_queues();
+    Light::from_slice(&data)
+}
+
 /// Extract just the centre column's light (`sections` of it); never copy
 /// worker snapshot sections.
 fn pack_lighting(
@@ -1021,6 +1376,31 @@ pub trait LightWorld {
     fn section(&self, cx: i32, s: usize, cz: i32) -> Option<&Arc<Section>>;
     /// Replace the light of a section `section` returned.
     fn set_section_light(&mut self, cx: i32, s: usize, cz: i32, light: Light);
+    /// Section lookup supporting signed section keys (absolute `cube_y` for cubic worlds).
+    fn section_key(&self, cx: i32, key: i32, cz: i32) -> Option<&Arc<Section>> {
+        (key >= 0).then(|| self.section(cx, key as usize, cz)).flatten()
+    }
+    /// Section light write supporting signed section keys (absolute `cube_y` for cubic worlds).
+    fn set_section_light_key(&mut self, cx: i32, key: i32, cz: i32, light: Light) {
+        if key >= 0 {
+            self.set_section_light(cx, key as usize, cz, light);
+        }
+    }
+    /// O(1) lowest sky-source Y from a cubic column's `ServerHeightMap`, if this world is cubic.
+    fn cubic_lowest_sky_source(&self, _x: i32, _z: i32) -> Option<i32> {
+        None
+    }
+    /// O(log segments) lowest opaque block strictly above `(x, y, z)` in a cubic column,
+    /// returning `Some(NO_HEIGHT)` when open sky extends above `y`.
+    fn cubic_lowest_opaque_above(&self, _x: i32, _y: i32, _z: i32) -> Option<i32> {
+        None
+    }
+    /// Syncs exact sky-opacity (`dampening >= 15`) into a cubic column's `ServerHeightMap`.
+    fn sync_cubic_opacity(&mut self, _x: i32, _y: i32, _z: i32, _opaque: bool) {}
+    /// Loaded `cube_y` keys in cubic column `(cx, cz)` at or above `min_cube_y`.
+    fn cubic_loaded_cubes_from(&self, _cx: i32, _cz: i32, _min_cube_y: i32) -> Option<Vec<i32>> {
+        None
+    }
     /// The column the world's chunks hold (its level's).
     fn layout(&self) -> ColumnLayout;
     /// What a part answered for the `dynamic_light` cell at (x, y, z), if its chunk holds an
@@ -1043,12 +1423,56 @@ impl<S: std::hash::BuildHasher> LightWorld for HashMap<(i32, i32), Arc<Chunk>, S
     fn section(&self, cx: i32, s: usize, cz: i32) -> Option<&Arc<Section>> {
         self.get(&(cx, cz))
             .filter(|c| c.lit)
-            .map(|c| &c.sections[s])
+            .and_then(|c| c.sections.get(s))
     }
     fn set_section_light(&mut self, cx: i32, s: usize, cz: i32, light: Light) {
         if let Some(chunk) = self.get_mut(&(cx, cz)) {
-            Arc::make_mut(&mut Arc::make_mut(chunk).sections[s]).light = light;
+            if let Some(sec) = Arc::make_mut(chunk).sections.get_mut(s) {
+                Arc::make_mut(sec).light = light;
+            }
         }
+    }
+    fn section_key(&self, cx: i32, key: i32, cz: i32) -> Option<&Arc<Section>> {
+        self.get(&(cx, cz))
+            .filter(|c| c.lit)
+            .and_then(|c| c.section_by_key(key))
+    }
+    fn set_section_light_key(&mut self, cx: i32, key: i32, cz: i32, light: Light) {
+        if let Some(chunk) = self.get_mut(&(cx, cz)) {
+            if let Some(sec) = Arc::make_mut(chunk).section_by_key_mut(key) {
+                Arc::make_mut(sec).light = light;
+            }
+        }
+    }
+    fn cubic_lowest_sky_source(&self, x: i32, z: i32) -> Option<i32> {
+        let col = self.get(&(x >> 4, z >> 4))?.cubic.as_ref()?;
+        let top = col
+            .opacity
+            .top_block_y((x & 15) as usize, (z & 15) as usize);
+        Some(if top == horizon_cubic::NO_HEIGHT {
+            col.layout.min_y()
+        } else {
+            top + 1
+        })
+    }
+    fn cubic_lowest_opaque_above(&self, x: i32, y: i32, z: i32) -> Option<i32> {
+        let col = self.get(&(x >> 4, z >> 4))?.cubic.as_ref()?;
+        Some(
+            col.opacity
+                .lowest_opaque_above((x & 15) as usize, (z & 15) as usize, y),
+        )
+    }
+    fn sync_cubic_opacity(&mut self, x: i32, y: i32, z: i32, opaque: bool) {
+        if let Some(chunk) = self.get_mut(&(x >> 4, z >> 4)) {
+            if let Some(col) = &mut Arc::make_mut(chunk).cubic {
+                col.opacity
+                    .on_opacity_change((x & 15) as usize, y, (z & 15) as usize, u8::from(opaque));
+            }
+        }
+    }
+    fn cubic_loaded_cubes_from(&self, cx: i32, cz: i32, min_cube_y: i32) -> Option<Vec<i32>> {
+        let col = self.get(&(cx, cz))?.cubic.as_ref()?;
+        Some(col.cubes.range(min_cube_y..).map(|(&cy, _)| cy).collect())
     }
 }
 /// The sections one relight touches, held for the whole flood fill so each
@@ -1081,8 +1505,15 @@ impl<'w> Region<'w> {
     }
     #[inline(always)]
     fn slot(&mut self, x: i32, y: i32, z: i32) -> Option<usize> {
-        let s = self.layout.section_index(y)?;
-        let key = (x >> 4, s as i32, z >> 4);
+        let sy = if self.layout.is_cubic() {
+            if !(self.layout.min_y()..self.layout.max_y()).contains(&y) {
+                return None;
+            }
+            y >> 4
+        } else {
+            self.layout.section_index(y)? as i32
+        };
+        let key = (x >> 4, sy, z >> 4);
         if self.last.0 != key {
             self.last = (key, self.load(key));
         }
@@ -1092,7 +1523,7 @@ impl<'w> Region<'w> {
         if let Some(&slot) = self.index.get(&key) {
             return slot;
         }
-        let slot = match self.world.section(key.0, key.1 as usize, key.2) {
+        let slot = match self.world.section_key(key.0, key.1, key.2) {
             Some(section) => {
                 self.slots.push(Slot {
                     key,
@@ -1176,7 +1607,7 @@ impl<'w> Region<'w> {
             drop(slot.section);
             let (cx, s, cz) = slot.key;
             self.world
-                .set_section_light(cx, s as usize, cz, Light::packed(light));
+                .set_section_light_key(cx, s, cz, Light::packed(light));
         }
     }
 }
@@ -1203,7 +1634,12 @@ impl LightChanges {
     /// A cell whose stored light changed.
     #[inline]
     pub fn push(&mut self, (x, y, z): Pos) {
-        let key = (x >> 4, (y - self.layout.min_y()) >> 4, z >> 4);
+        let sy = if self.layout.is_cubic() {
+            y >> 4
+        } else {
+            (y - self.layout.min_y()) >> 4
+        };
+        let key = (x >> 4, sy, z >> 4);
         *self.sections.entry(key).or_default() |= 1 << Self::class(x, y, z);
     }
     /// Cells of section `key` (x, section index, z) in the given classes.
@@ -1274,6 +1710,7 @@ impl LightChanges {
             }
             reach
         };
+        let is_cubic = self.layout.is_cubic();
         let sections = self.layout.sections() as i32;
         for (&(x, sy, z), &classes) in &self.sections {
             let mut offsets = 0;
@@ -1286,7 +1723,7 @@ impl LightChanges {
                 let o = offsets.trailing_zeros() as i32;
                 offsets &= offsets - 1;
                 let s = sy + o / 3 % 3 - 1;
-                if (0..sections).contains(&s) {
+                if is_cubic || (0..sections).contains(&s) {
                     out((x + o % 3 - 1, s, z + o / 9 - 1));
                 }
             }
@@ -1310,6 +1747,9 @@ fn set_level(world: &mut Region, sky: bool, p: Pos, value: u8) {
 /// `ChunkSkyLightSources`: the Y of the upper block of the highest occluded
 /// edge in the column (every block at or above it is a sky source).
 fn lowest_sky_source(world: &mut Region, tables: &LightTables, x: i32, z: i32) -> i32 {
+    if let Some(cubic_top) = world.world.cubic_lowest_sky_source(x, z) {
+        return cubic_top;
+    }
     let (min_y, max_y) = (world.layout.min_y(), world.layout.max_y());
     let mut y = max_y - 1;
     let Some(mut top) = world.state(x, y, z) else {
@@ -1387,6 +1827,53 @@ pub fn beside_unlit(changed: &LightChanges, unlit: impl Fn(i32, i32) -> bool) ->
     });
     columns
 }
+fn cubic_region_open_air(world: &mut Region, tables: &LightTables, x: i32, y: i32, z: i32) -> bool {
+    const OFF: [(i32, i32); 8] = [
+        (-4, 0),
+        (4, 0),
+        (0, -4),
+        (0, 4),
+        (-4, -4),
+        (4, -4),
+        (-4, 4),
+        (4, 4),
+    ];
+    let mut open = 0u32;
+    let mut sampled = 0u32;
+    for (ox, oz) in OFF {
+        if let Some(state) = world.state(x + ox, y, z + oz) {
+            sampled += 1;
+            if !tables.is_opaque_state(state) {
+                open += 1;
+            }
+        }
+    }
+    sampled > 0 && open * 8 >= sampled * 5
+}
+
+/// Sky-source light level at `(x, y, z)` in a Cubic Chunks level using the bounded
+/// cone-of-darkness model (`CUBIC_SHADOW_UMBRA` + `CUBIC_SHADOW_PENUMBRA`).
+fn cubic_sky_source_at(world: &mut Region, tables: &LightTables, x: i32, y: i32, z: i32) -> u8 {
+    let Some(state) = world.state(x, y, z) else {
+        return 0;
+    };
+    if tables.is_opaque_state(state) {
+        return 0;
+    }
+    let Some(ceiling) = world.world.cubic_lowest_opaque_above(x, y, z) else {
+        return 0;
+    };
+    if ceiling == horizon_cubic::NO_HEIGHT {
+        return 15;
+    }
+    let clearance = ceiling - y;
+    if clearance > CUBIC_SHADOW_UMBRA && cubic_region_open_air(world, tables, x, y, z) {
+        cubic_sky_penumbra(clearance)
+    } else {
+        0
+    }
+}
+
 fn relight_region(
     world: &mut Region,
     tables: &LightTables,
@@ -1396,34 +1883,76 @@ fn relight_region(
     scratch: &mut RelightScratch,
     changed: &mut LightChanges,
 ) {
+    // Sync exact sky-opacity into cubic `ServerHeightMap` so translucent blocks
+    // (leaves, glass, water, torches) never leave false opaque shadows.
+    if world.layout.is_cubic() {
+        for &(x, y, z) in positions {
+            if let Some(state) = world.state(x, y, z) {
+                world
+                    .world
+                    .sync_cubic_opacity(x, y, z, tables.is_opaque_state(state));
+            }
+        }
+    }
     crate::spans::time("lt_block", || {
         relight_layer(world, tables, false, positions, force, scratch, changed)
     });
     if sky_light {
         let (min_y, max_y) = (world.layout.min_y(), world.layout.max_y());
         let mut seeds = positions.to_vec();
-        let mut columns: FxHashMap<(i32, i32), i32> = FxHashMap::default();
-        crate::spans::time("lt_columns", || {
-            for &(x, _, z) in positions {
-                if columns.contains_key(&(x, z)) {
-                    continue;
-                }
-                let source = lowest_sky_source(world, tables, x, z);
-                columns.insert((x, z), source);
-                // Cells whose source status changed: non-15 at or above the new
-                // lowest source, and old 15s (sources) below it.
-                for y in source..max_y {
-                    if level(world, true, (x, y, z)).is_some_and(|l| l != 15) {
+        if world.layout.is_cubic() {
+            // Bounded cone-of-darkness column update: placing/breaking a block at `py`
+            // can only change sky light down to the end of its shadow cone (stopping
+            // early at the first opaque block underneath).
+            let max_reach = CUBIC_SHADOW_UMBRA + CUBIC_SHADOW_PENUMBRA + 16;
+            let mut visited: FxHashMap<(i32, i32), i32> = FxHashMap::default();
+            for &(x, py, z) in positions {
+                visited
+                    .entry((x, z))
+                    .and_modify(|top| *top = (*top).max(py))
+                    .or_insert(py);
+            }
+            for ((x, z), top_py) in visited {
+                let floor = (top_py - max_reach).max(min_y);
+                let mut y = top_py;
+                while y >= floor {
+                    let Some(state) = world.state(x, y, z) else {
+                        break;
+                    };
+                    if y < top_py && tables.is_opaque_state(state) {
+                        break;
+                    }
+                    let expected = cubic_sky_source_at(world, tables, x, y, z);
+                    if level(world, true, (x, y, z)).is_some_and(|l| l != expected) {
                         seeds.push((x, y, z));
                     }
-                }
-                let mut y = source - 1;
-                while y >= min_y && level(world, true, (x, y, z)) == Some(15) {
-                    seeds.push((x, y, z));
                     y -= 1;
                 }
             }
-        });
+        } else {
+            let mut columns: FxHashMap<(i32, i32), i32> = FxHashMap::default();
+            crate::spans::time("lt_columns", || {
+                for &(x, _, z) in positions {
+                    if columns.contains_key(&(x, z)) {
+                        continue;
+                    }
+                    let source = lowest_sky_source(world, tables, x, z);
+                    columns.insert((x, z), source);
+                    // Cells whose source status changed: non-15 at or above the new
+                    // lowest source, and old 15s (sources) below it.
+                    for y in source..max_y {
+                        if level(world, true, (x, y, z)).is_some_and(|l| l != 15) {
+                            seeds.push((x, y, z));
+                        }
+                    }
+                    let mut y = source - 1;
+                    while y >= min_y && level(world, true, (x, y, z)) == Some(15) {
+                        seeds.push((x, y, z));
+                        y -= 1;
+                    }
+                }
+            });
+        }
         crate::spans::time("lt_sky", || {
             relight_layer(world, tables, true, &seeds, force, scratch, changed)
         });
@@ -1508,20 +2037,25 @@ fn relight_layer(
     let sources = &mut scratch.sources;
     let mut last_xz = (i32::MIN, i32::MIN);
     let mut last_lowest = 0;
+    let is_cubic = world.layout.is_cubic();
     crate::spans::time("lt_sources", || {
         for &p in cleared.iter() {
             let seed = if sky {
-                let lowest = if (p.0, p.2) == last_xz {
-                    last_lowest
+                if is_cubic {
+                    cubic_sky_source_at(world, tables, p.0, p.1, p.2)
                 } else {
-                    let lowest = *sources
-                        .entry((p.0, p.2))
-                        .or_insert_with(|| lowest_sky_source(world, tables, p.0, p.2));
-                    last_xz = (p.0, p.2);
-                    last_lowest = lowest;
-                    lowest
-                };
-                if p.1 >= lowest { 15 } else { 0 }
+                    let lowest = if (p.0, p.2) == last_xz {
+                        last_lowest
+                    } else {
+                        let lowest = *sources
+                            .entry((p.0, p.2))
+                            .or_insert_with(|| lowest_sky_source(world, tables, p.0, p.2));
+                        last_xz = (p.0, p.2);
+                        last_lowest = lowest;
+                        lowest
+                    };
+                    if p.1 >= lowest { 15 } else { 0 }
+                }
             } else {
                 world.emission(tables, p.0, p.1, p.2)
             };

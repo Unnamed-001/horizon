@@ -286,6 +286,14 @@ impl Game<'_> {
             (target.x.floor() as i32) >> 4,
             (target.z.floor() as i32) >> 4,
         );
+        if self.world.shape.is_cubic() {
+            let cy = (target.y.floor() as i32) >> 4;
+            self.streaming.center = (cx, cz);
+            self.streaming.center_y = cy;
+            self.streaming
+                .prime_cubic_area(&mut self.world, (cx, cz), cy, 2, 3);
+            self.flush_cubic_handoff();
+        }
         if (-2..=2).all(|dz| (-2..=2).all(|dx| self.streaming.is_lit(cx + dx, cz + dz))) {
             return;
         }
@@ -1248,6 +1256,14 @@ impl Game<'_> {
             {
                 k += 1;
                 continue;
+            }
+            if self.world.shape.is_cubic() {
+                let cy = (trip.target.y.floor() as i32) >> 4;
+                self.streaming.center = (cx, cz);
+                self.streaming.center_y = cy;
+                self.streaming
+                    .prime_cubic_area(&mut self.world, (cx, cz), cy, 2, 3);
+                self.flush_cubic_handoff();
             }
             let mut trip = self.server_trips.remove(k);
             if trip.placed {

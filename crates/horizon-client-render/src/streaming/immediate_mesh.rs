@@ -182,44 +182,73 @@ impl Streaming {
             return Vec::new();
         }
         if !world.light_edits.is_empty() {
-            if world.light_edits.len() > INLINE_RELIGHT_MAX {
+            if !world.shape.is_cubic() && world.light_edits.len() > INLINE_RELIGHT_MAX {
                 // Pending lighting exceeds the inline budget: leave all affected sections dirty
                 // for the normal relighting and worker meshing path instead of uploading stale light.
                 // Nearby sections never left `dirty`.
-                for ((x, z), sections) in std::mem::take(&mut world.immediate_sections).columns() {
-                    for sy in sections.iter().map(|sy| sy as i32) {
-                        world.dirty_sections.insert((x, sy, z));
-                    }
+                for key in std::mem::take(&mut world.immediate_sections).all_entries() {
+                    world.dirty_sections.insert(key);
                 }
                 return Vec::new();
             }
             self.relight_edits(world);
         }
-        let ready_columns = {
-            let ranges = self.ranges();
-            let chunks = &world.chunks;
-            take_ready_immediate_sections(
-                prioritize_chunk_updates,
-                &mut world.immediate_sections,
-                &mut world.dirty_sections,
-                &self.lit,
-                &self.lighting,
-                |x, z| ranges.in_view(x, z),
-                |x, z| chunks.contains_key(&(x, z)),
-            )
-        };
         let mut regions: FxHashMap<(i32, i32), Arc<Region>> = FxHashMap::default();
         let mut player = Vec::new();
-        for ((x, z), sections) in ready_columns {
-            let Some(region) = Self::region(world, x, z) else {
-                // Keep sections dirty for workers if a neighbour column disappeared.
-                for sy in sections.iter().map(|sy| sy as i32) {
-                    world.dirty_sections.insert((x, sy, z));
+        if world.shape.is_cubic() {
+            let total = world.immediate_sections.len();
+            if total > 0 && total <= IMMEDIATE_MESH_LIMIT {
+                let taken = std::mem::take(&mut world.immediate_sections);
+                let ranges = self.ranges();
+                let mut accepted = Vec::new();
+                for (x, sy, z) in taken.all_entries() {
+                    if !world.chunks.contains_key(&(x, z))
+                        || !ranges.in_view(x, z)
+                        || !neighbours_lit(&self.lit, &self.lighting, x, z)
+                    {
+                        continue;
+                    }
+                    world.dirty_sections.remove((x, sy, z));
+                    accepted.push((x, sy, z));
                 }
-                continue;
+                for (x, sy, z) in accepted {
+                    if !regions.contains_key(&(x, z)) {
+                        let Some(region) = Self::region(world, x, z) else {
+                            world.dirty_sections.insert((x, sy, z));
+                            continue;
+                        };
+                        regions.insert((x, z), region);
+                    }
+                    player.push((x, sy, z));
+                }
+            } else {
+                world.immediate_sections.clear();
+            }
+        } else {
+            let ready_columns = {
+                let ranges = self.ranges();
+                let chunks = &world.chunks;
+                take_ready_immediate_sections(
+                    prioritize_chunk_updates,
+                    &mut world.immediate_sections,
+                    &mut world.dirty_sections,
+                    &self.lit,
+                    &self.lighting,
+                    |x, z| ranges.in_view(x, z),
+                    |x, z| chunks.contains_key(&(x, z)),
+                )
             };
-            regions.insert((x, z), region);
-            player.extend(sections.iter().map(|sy| (x, sy as i32, z)));
+            for ((x, z), sections) in ready_columns {
+                let Some(region) = Self::region(world, x, z) else {
+                    // Keep sections dirty for workers if a neighbour column disappeared.
+                    for sy in sections.iter().map(|sy| sy as i32) {
+                        world.dirty_sections.insert((x, sy, z));
+                    }
+                    continue;
+                };
+                regions.insert((x, z), region);
+                player.extend(sections.iter().map(|sy| (x, sy as i32, z)));
+            }
         }
         let nearby: Vec<_> = {
             let ranges = self.ranges();

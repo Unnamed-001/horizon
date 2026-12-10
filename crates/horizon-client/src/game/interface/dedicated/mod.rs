@@ -1878,6 +1878,19 @@ impl Game<'_> {
         if let Some(c) = guest.or(spawn) {
             self.streaming.center = c;
         }
+        if self.world.shape.is_cubic() {
+            let guest_y = self.lan.as_ref().and_then(|h| {
+                h.hub
+                    .guests
+                    .iter()
+                    .find(|g| g.participates_online() && super::game_mode::loads_chunks(rule, g.spectator()))
+                    .map(|g| (g.position[1] / 16.0).floor() as i32)
+            });
+            let spawn_y = self.spawn.map(|s| (s.y / 16.0).floor() as i32);
+            if let Some(cy) = guest_y.or(spawn_y) {
+                self.streaming.center_y = cy;
+            }
+        }
     }
 
     pub(super) fn ban_ip_target(&self, target: &str) -> Option<String> {

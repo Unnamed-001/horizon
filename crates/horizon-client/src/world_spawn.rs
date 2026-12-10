@@ -40,7 +40,12 @@ pub fn level_respawn_pos(level: &impl SpawnLevel, x: i32, z: i32) -> Option<[i32
     if surface <= top && surface > level.height(HeightmapType::OceanFloor, x, z) {
         return None;
     }
-    for y in (level.min_y()..=top + 1).rev() {
+    let floor = if top.saturating_sub(level.min_y()) > 4096 {
+        level.min_y().max(top.saturating_sub(512))
+    } else {
+        level.min_y()
+    };
+    for y in (floor..=top + 1).rev() {
         if level.has_fluid(x, y, z) {
             break;
         }

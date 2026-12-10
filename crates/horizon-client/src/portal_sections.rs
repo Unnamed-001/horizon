@@ -94,13 +94,25 @@ impl PortalSections {
         });
         if cached.chunk.as_ptr() != Arc::as_ptr(chunk) {
             // Preserve maybe_has, including unused entries and global palettes.
-            cached.sections = chunk
-                .sections
-                .iter()
-                .enumerate()
-                .filter(|(_, section)| section.blocks.maybe_has(&mut portal))
-                .map(|(i, _)| i)
-                .collect();
+            cached.sections = if let Some(col) = &chunk.cubic {
+                if col
+                    .cubes
+                    .values()
+                    .any(|section| section.blocks.maybe_has(&mut portal))
+                {
+                    SectionMask::below(1)
+                } else {
+                    SectionMask::EMPTY
+                }
+            } else {
+                chunk
+                    .sections
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, section)| section.blocks.maybe_has(&mut portal))
+                    .map(|(i, _)| i)
+                    .collect()
+            };
             cached.chunk = Arc::downgrade(chunk);
         }
         cached.sections
@@ -280,6 +292,40 @@ mod tests {
         assert!(
             !cache.any(&chunks, portal),
             "a cleared map still answers yes"
+        );
+    }
+
+    #[test]
+    fn cubic_chunk_detects_portal_blocks_at_arbitrary_y() {
+        let portal = |id: u32| id == 7;
+        let mut chunks = ChunkMap::default();
+        let mut cache = PortalSections::default();
+        chunks.insert((0, 0), Arc::new(Chunk::empty_cubic(0, 0)));
+        assert!(!cache.any(&chunks, portal));
+
+        chunks.mutate_chunk((0, 0), |c| {
+            Arc::make_mut(c).set(2, 300, 3, 7);
+        });
+        assert!(
+            cache.any(&chunks, portal),
+            "portal block above Y=256 in cubic chunk must be detected"
+        );
+
+        chunks.mutate_chunk((0, 0), |c| {
+            let chunk = Arc::make_mut(c);
+            chunk.set(2, 300, 3, 0);
+            if let Some(sec) = chunk.section_by_key_mut(300 >> 4) {
+                Arc::make_mut(sec).compact();
+            }
+        });
+        assert!(!cache.any(&chunks, portal));
+
+        chunks.mutate_chunk((0, 0), |c| {
+            Arc::make_mut(c).set(4, -50_000, 5, 7);
+        });
+        assert!(
+            cache.any(&chunks, portal),
+            "portal block at negative cubic Y must be detected"
         );
     }
 }

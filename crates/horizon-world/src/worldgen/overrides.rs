@@ -170,12 +170,14 @@ impl LevelHeight {
         let int = |k: &str| i32::try_from(v[k].as_i64()?).ok();
         let (min_y, height) = (int("min_y")?, int("height")?);
         let logical_height = int("logical_height").unwrap_or(height);
-        let valid = min_y % 16 == 0
-            && height % 16 == 0
-            && height >= 16
-            && min_y >= -2032
-            && i64::from(min_y) + i64::from(height) <= 2032
-            && (0..=height).contains(&logical_height);
+        let cubic = min_y == -(1 << 29) && height == (1 << 30);
+        let valid = cubic
+            || (min_y % 16 == 0
+                && height % 16 == 0
+                && height >= 16
+                && min_y >= -2032
+                && i64::from(min_y) + i64::from(height) <= 2032
+                && (0..=height).contains(&logical_height));
         valid.then_some(Self {
             min_y,
             height,

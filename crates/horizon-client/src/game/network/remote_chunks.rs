@@ -245,10 +245,21 @@ fn combine_sky_and_block(sky: &[u8], block: &[u8]) -> Box<[u8; 4096]> {
 
 impl ChunkFormat {
     pub(super) fn new(dimension: &DimensionType, biome_map: Vec<u16>, biome_bits: u8) -> Self {
+        let infinite_cubic = dimension.min_y == horizon_client::chunk::CUBIC_MIN_Y
+            && dimension.height == horizon_client::chunk::CUBIC_HEIGHT;
+        let extended_cubic = dimension.min_y == horizon_client::chunk::EXTENDED_MIN_Y
+            && dimension.height == horizon_client::chunk::EXTENDED_HEIGHT;
+        let cubic = infinite_cubic || extended_cubic;
         Self {
-            column: ColumnLayout::VANILLA,
+            column: if infinite_cubic {
+                ColumnLayout::CUBIC
+            } else if extended_cubic {
+                ColumnLayout::EXTENDED_CUBIC
+            } else {
+                ColumnLayout::VANILLA
+            },
             min_y: dimension.min_y,
-            sections: dimension.sections(),
+            sections: if cubic { 0 } else { dimension.sections() },
             has_skylight: dimension.has_skylight,
             biome_map,
             biome_bits,
@@ -518,6 +529,15 @@ impl ChunkFormat {
         p: &play::LevelChunkWithLight,
         scratch: &mut DecodeScratch,
     ) -> Result<Chunk, String> {
+        if self.column.is_cubic() {
+            let chunk = horizon_client::lan::handoff::take_cubic(p.x, p.z).unwrap_or_else(|| {
+                let mut c = Chunk::empty_cubic(p.x, p.z);
+                c.lit = true;
+                c.light_loaded = true;
+                c
+            });
+            return Ok(chunk);
+        }
         let generation = shared_generation();
         let ours = block_strategy();
         let offset = (self.min_y - self.column.min_y()).div_euclid(16);
@@ -725,6 +745,9 @@ impl ChunkFormat {
 
     /// Borrowed zero-allocation slice view of a light update packet's layers.
     fn light_slices<'a>(&self, light: &'a LightData) -> Vec<(Option<&'a [u8]>, Option<&'a [u8]>)> {
+        if self.column.is_cubic() {
+            return Vec::new();
+        }
         let column = self.column.sections() as i32;
         let mut layers: Vec<(Option<&'a [u8]>, Option<&'a [u8]>)> =
             vec![(None, None); self.column.sections()];
@@ -1150,6 +1173,25 @@ impl Game<'_> {
                 log::warn!("Horizon: biomes of chunk {x} {z}: {e}");
             }
         }
+        if self.world.shape.is_cubic() {
+            for data in &p.chunks {
+                let [x, z] = data.pos;
+                for dz in -1..=1 {
+                    for dx in -1..=1 {
+                        let n = (x + dx, z + dz);
+                        if let Some(chunk) = self.world.chunks.get(&n)
+                            && let Some(col) = &chunk.cubic
+                        {
+                            let ys: Vec<i32> = col.cubes.keys().copied().collect();
+                            for cy in ys {
+                                self.world.dirty_sections.insert((n.0, cy, n.1));
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
         let mask = horizon_client::section_mask::SectionMask::below(self.world.layout().sections());
         for data in &p.chunks {
             let [x, z] = data.pos;
@@ -1166,6 +1208,9 @@ impl Game<'_> {
 
     /// `handleLightUpdatePacket`: the sections it names take its light.
     pub(super) fn remote_light_update(&mut self, p: &play::LightUpdate) {
+        if self.world.shape.is_cubic() {
+            return;
+        }
         let Some(format) = self.remote.as_ref().map(|r| r.chunk_format.clone()) else {
             return;
         };

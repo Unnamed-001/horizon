@@ -1037,6 +1037,27 @@ impl Game<'_> {
     }
     /// Highest motion-blocking (no leaves) block + 1 (Heightmap MOTION_BLOCKING_NO_LEAVES).
     pub(super) fn motion_top(&self, x: i32, z: i32) -> i32 {
+        if self.world.shape.is_cubic() {
+            if let Some(chunk) = self.world.chunks.get(&(x >> 4, z >> 4))
+                && let Some(col) = &chunk.cubic
+            {
+                for (&cube_y, section) in col.cubes.iter().rev() {
+                    if section.blocks.uniform() == Some(self.world.air.0) {
+                        continue;
+                    }
+                    let base = cube_y << 4;
+                    for y in (base..base + 16).rev() {
+                        let f = self.res.facts().get(self.world.block(x, y, z));
+                        if (f.full_collision || f.fluid != Fluid::None)
+                            && !f.name.ends_with("leaves")
+                        {
+                            return y + 1;
+                        }
+                    }
+                }
+            }
+            return self.world.bottom_y();
+        }
         let top = if self.dim == Dim::Nether { 127 } else { 319 };
         for y in (self.world.bottom_y()..=top).rev() {
             let f = self.res.facts().get(self.world.block(x, y, z));

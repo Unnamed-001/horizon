@@ -93,6 +93,71 @@ impl World {
             let Some(chunk) = self.chunks.get(&key) else {
                 continue;
             };
+            if chunk.is_cubic() {
+                let (min_y, max_y) = (chunk.min_y(), chunk.max_y());
+                let list = &by_chunk[&key];
+                let mut touched_cubes: std::collections::BTreeSet<i32> =
+                    std::collections::BTreeSet::new();
+                let mut cubic_writes: Vec<(i32, i32, i32, u32)> = Vec::new();
+                let mut any = 0u64;
+                for &i in list {
+                    let r = runs[i as usize];
+                    let (lx, lz) = (r.x & 15, r.z & 15);
+                    let (y0, y1) = (r.y0.max(min_y), r.y1.min(max_y - 1));
+                    for yy in y0..=y1 {
+                        let old = chunk.get(lx, yy, lz);
+                        if old == r.state {
+                            continue;
+                        }
+                        if let Some(f) = r.only {
+                            let f = f as usize;
+                            if filter_memo.len() <= f {
+                                filter_memo.resize_with(f + 1, || Memo(Vec::new()));
+                            }
+                            if !filter_memo[f].get(old, |s| matches(f as u16, s)) {
+                                continue;
+                            }
+                        }
+                        cubic_writes.push((lx, yy, lz, r.state));
+                        touched_cubes.insert(yy >> 4);
+                        any += 1;
+                        if tracked_memo.get(old, &mut tracked)
+                            || tracked_memo.get(r.state, &mut tracked)
+                        {
+                            out.tracked.push(((r.x, yy, r.z), old, r.state));
+                        }
+                    }
+                }
+                if any == 0 {
+                    continue;
+                }
+                out.changed += any;
+                out.chunks += 1;
+                self.chunks
+                    .mutate_chunk(key, |chunk| {
+                        let chunk = std::sync::Arc::make_mut(chunk);
+                        for (lx, yy, lz, state) in cubic_writes {
+                            chunk.set(lx, yy, lz, state);
+                        }
+                    })
+                    .expect("looked up above");
+                self.revision = self.revision.wrapping_add(1);
+                self.modified.insert(key);
+                if self.block_log.is_some() {
+                    self.bulk_log.insert(key);
+                }
+                for cy in touched_cubes {
+                    for dy in -1..=1 {
+                        for dz in -1..=1 {
+                            for dx in -1..=1 {
+                                self.dirty_sections
+                                    .insert((key.0 + dx, cy + dy, key.1 + dz));
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
             let (min_y, sections) = (chunk.min_y(), chunk.sections.len());
             let max_y = chunk.max_y();
             let list = &by_chunk[&key];

@@ -435,9 +435,9 @@ pub struct Visible {
 /// The camera-relative origin of the section at `key`.
 pub(super) fn origin(key: SectionKey, min_y: i32, camera: DVec3) -> DVec3 {
     DVec3::new(
-        f64::from(key.0 * 16),
-        f64::from(min_y + key.1 * 16),
-        f64::from(key.2 * 16),
+        (i64::from(key.0) * 16) as f64,
+        (i64::from(min_y) + i64::from(key.1) * 16) as f64,
+        (i64::from(key.2) * 16) as f64,
     ) - camera
 }
 
@@ -468,7 +468,7 @@ fn column_oy_f32(y: i32, min_y: i32, cam_y: f64, table: &[f32; Y_TABLE_LEN]) -> 
     if (0..Y_TABLE_LEN as i32).contains(&y) {
         table[y as usize]
     } else {
-        (f64::from(min_y + y * 16) - cam_y) as f32
+        ((i64::from(min_y) + i64::from(y) * 16) as f64 - cam_y) as f32
     }
 }
 
@@ -484,7 +484,7 @@ fn section_oy(
         let i = y as usize;
         (y_oy_f32[i], y_dy8_sq[i])
     } else {
-        let oy = f64::from(min_y + y * 16) - cam_y;
+        let oy = (i64::from(min_y) + i64::from(y) * 16) as f64 - cam_y;
         let dy8 = oy + 8.0;
         (oy as f32, dy8 * dy8)
     }

@@ -4589,8 +4589,9 @@ fn the_debug_preset_is_saved_and_read_back() {
 fn world_preset_next_and_prev_cycle_bidirectionally() {
     let first = WorldPreset::Normal;
     assert_eq!(first.next(), WorldPreset::Flat);
-    assert_eq!(first.prev(), WorldPreset::SingleBiomeSurface);
-    assert_eq!(WorldPreset::SingleBiomeSurface.next(), WorldPreset::Normal);
+    assert_eq!(first.prev(), WorldPreset::Cubic);
+    assert_eq!(WorldPreset::SingleBiomeSurface.next(), WorldPreset::Cubic);
+    assert_eq!(WorldPreset::Cubic.next(), WorldPreset::Normal);
     for preset in WorldPreset::ALL {
         assert_eq!(preset.next().prev(), preset);
         assert_eq!(preset.prev().next(), preset);

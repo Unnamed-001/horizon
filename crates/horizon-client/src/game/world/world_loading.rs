@@ -808,7 +808,12 @@ pub(super) fn level_shapes(
     let (mut overrides, _) =
         horizon_client::datapack::worldgen_overrides(&enabled, |b| biomes.contains(b));
     horizon_client::save::merge_saved_world_gen_dimensions(world_root, &mut overrides);
-    let shapes = shapes_of(&overrides);
+    let mut shapes = shapes_of(&overrides);
+    if horizon_client::save::is_cubic_world(world_root) {
+        shapes.overworld = horizon_client::chunk::LevelShape::CUBIC_OVERWORLD;
+    } else if horizon_client::save::is_extended_normal_world(world_root) {
+        shapes.overworld = horizon_client::chunk::LevelShape::EXTENDED_OVERWORLD;
+    }
     set_level_sea_levels(
         &overrides,
         horizon_world::worldgen::overrides::mod_dimensions(),
@@ -1223,7 +1228,29 @@ pub(super) fn make_streaming(
     if flat.is_some() || flat_vanilla.is_some() {
         register_sea_level(-63);
     }
-    let mut streaming = if let Some(generate) =
+    let mut streaming = if shape.is_cubic() {
+        register_sea_level(horizon_client::cubic_world::CUBIC_SEA_LEVEL);
+        let dim_dir = horizon_client::save::dimension_dir(world_root, dim.id());
+        let store = Arc::new(horizon_client::cubic_world::CubicSaveStore::open(dim_dir));
+        let palette =
+            horizon_client::cubic_world::CubicPalette::from_registry(pack.assets.registry, &biomes);
+        let cubic_gen = Arc::new(
+            horizon_client::cubic_world::CubicTerrainGenerator::new(seed, palette, Some(store))
+                .with_bounds(
+                    shape.min_y,
+                    shape.max_y(),
+                    shape.min_y > horizon_client::chunk::CUBIC_MIN_Y,
+                    shape.column(),
+                ),
+        );
+        let mut streaming = Streaming::new(
+            cubic_gen.clone(),
+            pack.context_with(biomes.clone()),
+            res.threads(),
+        );
+        streaming.set_cubic_generator(cubic_gen);
+        streaming
+    } else if let Some(generate) =
         runtime.filter(|generate| !matches!(generate, super::runtime_levels::Generate::Stem(_)))
     {
         // A level a mod opened with the default layers or with air alone.

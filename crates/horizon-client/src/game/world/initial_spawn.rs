@@ -37,6 +37,24 @@ impl SpawnLevel for Columns<'_, '_> {
         self.world.bottom_y()
     }
     fn height(&self, kind: HeightmapType, x: i32, z: i32) -> i32 {
+        if self.world.shape.is_cubic() {
+            if let Some(chunk) = self.world.chunks.get(&(x >> 4, z >> 4))
+                && let Some(col) = &chunk.cubic
+            {
+                for (&cube_y, section) in col.cubes.iter().rev() {
+                    if section.blocks.uniform() == Some(self.world.air.0) {
+                        continue;
+                    }
+                    let base = cube_y << 4;
+                    if let Some(y) = (base..base + 16).rev().find(|&y| {
+                        kind.is_opaque(self.properties.heightmap_state(self.world.block(x, y, z)))
+                    }) {
+                        return y + 1;
+                    }
+                }
+            }
+            return self.world.bottom_y();
+        }
         (self.world.bottom_y()..self.world.top_y())
             .rev()
             .find(|&y| kind.is_opaque(self.properties.heightmap_state(self.world.block(x, y, z))))
@@ -91,6 +109,11 @@ impl Game<'_> {
     }
     /// ChunkGenerator.getOrigin and getSpawnHeight of the overworld.
     fn spawn_origin(&self) -> Result<((i32, i32), i32)> {
+        if self.world.shape.is_cubic()
+            && let Some(cubic_gen) = self.streaming.cubic_generator()
+        {
+            return Ok(((0, 0), cubic_gen.spawn_y(8, 8)));
+        }
         if let Some(flat) =
             horizon_client::save::world_gen_settings(&self.world_root).and_then(|s| {
                 horizon_client::flatgen::FlatTerrain::from_settings(
@@ -133,6 +156,16 @@ impl Game<'_> {
             Some(origin) => origin,
             None => *self.spawn_origin.insert(self.spawn_origin()?),
         };
+        if self.world.shape.is_cubic() {
+            self.streaming.center = (ox, oz);
+            self.streaming.center_y = height >> 4;
+            self.streaming
+                .prime_cubic_area(&mut self.world, (ox, oz), height >> 4, 2, 3);
+            if let Some(pos) = spawn_pos_in_chunk(&self.spawn_columns(), ox, oz) {
+                return Ok(Some(pos));
+            }
+            return Ok(Some([ox * 16 + 8, height, oz * 16 + 8]));
+        }
         while let Some((dx, dz)) = self.spawn_spiral.current() {
             if self.spawn_spiral.tested() {
                 let (cx, cz) = (ox + dx, oz + dz);
@@ -410,11 +443,19 @@ impl Game<'_> {
     /// down onto the ground.
     fn fixup_spawn_height(&self, pos: [i32; 3]) -> Vec3 {
         let [x, mut y, z] = pos;
-        while !self.player_fits([x, y, z]) && y < self.world.top_y() - 1 {
+        let (min_y, max_y) = if self.world.shape.is_cubic() {
+            (
+                pos[1].saturating_sub(256).max(self.world.bottom_y()),
+                pos[1].saturating_add(256).min(self.world.top_y() - 1),
+            )
+        } else {
+            (self.world.bottom_y(), self.world.top_y() - 1)
+        };
+        while !self.player_fits([x, y, z]) && y < max_y {
             y += 1;
         }
         y -= 1;
-        while self.player_fits([x, y, z]) && y > self.world.bottom_y() {
+        while self.player_fits([x, y, z]) && y > min_y {
             y -= 1;
         }
         bottom_center([x, y + 1, z])

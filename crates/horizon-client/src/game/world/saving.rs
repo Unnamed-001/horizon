@@ -219,6 +219,16 @@ impl Game<'_> {
                     Ok(false)
                 }
                 Stage::Chunks(keys) => {
+                    if self.world.shape.is_cubic() {
+                        if let Some(store) = self.streaming.cubic_save_store().cloned() {
+                            horizon_client::cubic_world::save_cubic_world(&mut self.world, &store)?;
+                        }
+                        self.world.modified.clear();
+                        keys.clear();
+                        self.spawn_loaded_entities();
+                        save.stage = Stage::Entities(self.world.chunks.keys().copied().collect());
+                        return Ok(false);
+                    }
                     let started = Instant::now();
                     for _ in 0..SNAPSHOTS_PER_FRAME {
                         let Some(&key) = keys.front() else { break };
@@ -477,8 +487,14 @@ impl Game<'_> {
         }
         let chunks = self.with_entities(keys.iter().filter_map(|k| self.world.chunks.get(k)));
         self.native_full_chunk_snapshots(&chunks);
-        self.save
-            .save_later(&chunks, self.pack.assets.registry, world_biomes!(self))?;
+        if self.world.shape.is_cubic() {
+            if let Some(store) = self.streaming.cubic_save_store().cloned() {
+                horizon_client::cubic_world::save_cubic_world(&mut self.world, &store)?;
+            }
+        } else {
+            self.save
+                .save_later(&chunks, self.pack.assets.registry, world_biomes!(self))?;
+        }
         // Prepare entities while the chunk writer runs, then use one barrier.
         if !drain {
             self.world.modified.autosaved(&keys, Instant::now());

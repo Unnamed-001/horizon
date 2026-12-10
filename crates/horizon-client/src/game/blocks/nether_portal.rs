@@ -1410,6 +1410,29 @@ impl Game<'_> {
             return true;
         }
         let (min, max) = (BlockPos::containing(min), BlockPos::containing(max));
+        if self.world.shape.is_cubic() {
+            let (x0, x1) = (min.x >> 4, max.x >> 4);
+            let (y0, y1) = (min.y >> 4, max.y >> 4);
+            let (z0, z1) = (min.z >> 4, max.z >> 4);
+            let count = (i64::from(x1) - i64::from(x0) + 1)
+                * (i64::from(y1) - i64::from(y0) + 1)
+                * (i64::from(z1) - i64::from(z0) + 1);
+            if count > 64 {
+                return true;
+            }
+            let chunks = &self.world.chunks;
+            return (x0..=x1).any(|cx| {
+                (z0..=z1).any(|cz| {
+                    chunks.get(&(cx, cz)).is_some_and(|chunk| {
+                        chunk.cubic.as_ref().is_some_and(|col| {
+                            col.cubes.range(y0..=y1).any(|(_, section)| {
+                                section.blocks.maybe_has(|v| self.is_portal_state(v))
+                            })
+                        })
+                    })
+                })
+            });
+        }
         let top = self.world.layout().sections() as i32 - 1;
         let (x0, x1) = (min.x >> 4, max.x >> 4);
         let (z0, z1) = (min.z >> 4, max.z >> 4);

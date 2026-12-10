@@ -88,7 +88,12 @@ impl Luminance {
     }
 }
 
-/// One light this frame: where it is (world space) and its level, 1 to 15.
+/// Bit flag on [`Source::level`] marking a directional flashlight/lantern spotlight cone
+/// along the camera's forward look axis (encoded as `-power` in `[f32; 4]` for WGSL shaders).
+pub const SPOTLIGHT_BIT: u8 = 0x80;
+
+/// One light this frame: where it is (world space) and its level, 1 to 15
+/// (optionally OR'd with [`SPOTLIGHT_BIT`] for a directional lantern cone).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Source {
     pub at: DVec3,
@@ -120,7 +125,7 @@ pub fn select_iter(
     for source in sources {
         let distance = source.at.distance_squared(camera);
         // The original <= test also rejects NaN and infinite distances.
-        if source.level == 0 || !(0.0..=REACH * REACH).contains(&distance) {
+        if (source.level & !SPOTLIGHT_BIT) == 0 || !(0.0..=REACH * REACH).contains(&distance) {
             continue;
         }
         let at = near[..len].partition_point(|(d, _)| d.total_cmp(&distance).is_le());
@@ -135,7 +140,13 @@ pub fn select_iter(
     }
     out.extend(near[..len].iter().map(|(_, s)| {
         let p = (s.at - camera).as_vec3();
-        [p.x, p.y, p.z, f32::from(s.level.min(15))]
+        let power = f32::from((s.level & !SPOTLIGHT_BIT).min(15));
+        let w = if (s.level & SPOTLIGHT_BIT) != 0 {
+            -power
+        } else {
+            power
+        };
+        [p.x, p.y, p.z, w]
     }));
 }
 

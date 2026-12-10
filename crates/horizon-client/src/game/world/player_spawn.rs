@@ -17,6 +17,12 @@ impl Game<'_> {
         let feet = if let Some(p) = saved {
             let (cx, cz) = ((p.x.floor() as i32) >> 4, (p.z.floor() as i32) >> 4);
             self.streaming.center = (cx, cz);
+            if self.world.shape.is_cubic() {
+                let cy = (p.y / 16.0).floor() as i32;
+                self.streaming.center_y = cy;
+                self.streaming
+                    .prime_cubic_area(&mut self.world, (cx, cz), cy, 2, 2);
+            }
             if !(-1..=1).all(|dz| (-1..=1).all(|dx| self.streaming.is_lit(cx + dx, cz + dz))) {
                 return Ok(());
             }

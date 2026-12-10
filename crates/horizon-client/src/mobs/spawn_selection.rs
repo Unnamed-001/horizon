@@ -1327,7 +1327,12 @@ pub fn spawn_category_for_chunk<L: NaturalLevel, R: RandomSource>(
     let x = chunk.0 * 16 + random.next_int_bound(16).unwrap_or(0);
     let z = chunk.1 * 16 + random.next_int_bound(16).unwrap_or(0);
     let top = l.heightmap(Heightmap::WorldSurface, x, z);
-    let min = l.min_y();
+    let raw_min = l.min_y();
+    let min = if top.saturating_sub(raw_min) > 4096 {
+        raw_min.max(top.saturating_sub(256))
+    } else {
+        raw_min
+    };
     let y = min + random.next_int_bound(top - min + 1).unwrap_or(0);
     trace(Event::Start(category, [x, y, z]));
     if y > min {

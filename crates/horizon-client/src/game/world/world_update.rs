@@ -165,7 +165,110 @@ impl Game<'_> {
             self.lod_observe_later(resident);
         }
     }
+    /// Flushes newly loaded and unloaded 3D cubic sections from the server's
+    /// streaming queue to the in-process `lan::handoff` channel for the local window.
+    pub(in crate::game) fn flush_cubic_handoff(&mut self) {
+        if self.remote.is_some() || !self.world.shape.is_cubic() {
+            return;
+        }
+        let loaded_cubic = self.streaming.take_loaded_cubic_sections();
+        let unloaded_cubic = self.streaming.take_unloaded_sections();
+        if loaded_cubic.is_empty() && unloaded_cubic.is_empty() {
+            return;
+        }
+        let mut deltas = Vec::with_capacity(loaded_cubic.len() + unloaded_cubic.len() + 8);
+        let mut sent_opacity = horizon_client::fast_hash::FxHashSet::default();
+        for (cx, cy, cz) in loaded_cubic {
+            if let Some(chunk) = self.world.chunks.get(&(cx, cz))
+                && let Some(col) = &chunk.cubic
+            {
+                if sent_opacity.insert((cx, cz)) {
+                    deltas.push(horizon_client::lan::handoff::CubicDelta::ColumnOpacity {
+                        x: cx,
+                        z: cz,
+                        opacity: col.opacity.clone(),
+                    });
+                }
+                if let Some(sec) = col.cubes.get(&cy) {
+                    deltas.push(horizon_client::lan::handoff::CubicDelta::Cube {
+                        x: cx,
+                        y: cy,
+                        z: cz,
+                        section: std::sync::Arc::clone(sec),
+                    });
+                }
+            }
+        }
+        for (cx, cy, cz) in unloaded_cubic {
+            deltas.push(horizon_client::lan::handoff::CubicDelta::UnloadCube {
+                x: cx,
+                y: cy,
+                z: cz,
+            });
+        }
+        if !deltas.is_empty() {
+            horizon_client::lan::handoff::push_cubic_deltas(deltas);
+        }
+    }
+
     pub(in crate::game) fn update_world(&mut self) {
+        // Apply newly streamed/primed 3D cubic cubes BEFORE polling remote packets so
+        // fresh cubes are resident before any BlockUpdate / BlockEvent / BlockEntityData
+        // packets for those positions run (and never overwrite client predictions or
+        // moving pistons created by BlockEvent).
+        let mut client_unloaded_cubic: Vec<(i32, i32, i32)> = Vec::new();
+        if self.remote.is_some() && self.world.shape.is_cubic() {
+            let deltas = horizon_client::lan::handoff::take_cubic_deltas();
+            for delta in deltas {
+                match delta {
+                    horizon_client::lan::handoff::CubicDelta::Cube { x, y, z, section } => {
+                        if !self.world.chunks.contains_key(&(x, z)) {
+                            let mut chunk = horizon_client::chunk::Chunk::empty_cubic(x, z);
+                            chunk.lit = true;
+                            chunk.light_loaded = true;
+                            self.streaming.insert_remote(&mut self.world, chunk);
+                        }
+                        self.world.chunks.mutate_chunk((x, z), |chunk| {
+                            let chunk = std::sync::Arc::make_mut(chunk);
+                            chunk.insert_cubic_section(y, section, false);
+                        });
+                        self.world.dirty_sections.insert((x, y, z));
+                        for (dx, dy, dz) in [
+                            (-1, 0, 0),
+                            (1, 0, 0),
+                            (0, -1, 0),
+                            (0, 1, 0),
+                            (0, 0, -1),
+                            (0, 0, 1),
+                        ] {
+                            let (nx, ny, nz) = (x + dx, y + dy, z + dz);
+                            if self
+                                .world
+                                .chunks
+                                .get(&(nx, nz))
+                                .is_some_and(|c| c.section_by_key(ny).is_some())
+                            {
+                                self.world.dirty_sections.insert((nx, ny, nz));
+                            }
+                        }
+                    }
+                    horizon_client::lan::handoff::CubicDelta::ColumnOpacity { x, z, opacity } => {
+                        self.world.chunks.mutate_chunk((x, z), |chunk| {
+                            if let Some(col) = std::sync::Arc::make_mut(chunk).cubic.as_mut() {
+                                col.opacity = opacity;
+                            }
+                        });
+                    }
+                    horizon_client::lan::handoff::CubicDelta::UnloadCube { x, y, z } => {
+                        self.world.chunks.mutate_chunk((x, z), |chunk| {
+                            std::sync::Arc::make_mut(chunk).remove_cubic_section(y);
+                        });
+                        self.world.dirty_sections.remove((x, y, z));
+                        client_unloaded_cubic.push((x, y, z));
+                    }
+                }
+            }
+        }
         if let Err(e) = horizon_client::spans::time("poll_remote", || self.poll_remote()) {
             log::warn!("Horizon: {e}");
         }
@@ -189,7 +292,9 @@ impl Game<'_> {
             self.clear_lod();
             self.all_sections_changed();
         }
-        horizon_client::spans::time("prepare_lod", || self.prepare_lod());
+        if !self.world.shape.is_cubic() {
+            horizon_client::spans::time("prepare_lod", || self.prepare_lod());
+        }
         // The columns the single-player server changed in bulk without sending them, which far terrain still drew
         // as this window last saw them: summarized again (taken every tick, far terrain on or off, so none waits).
         if self.remote.is_some() {
@@ -212,6 +317,7 @@ impl Game<'_> {
                 .remote
                 .as_ref()
                 .map_or(own, |r| view_center(own, r.chunk_center));
+            self.streaming.center_y = (p.position.y / 16.0).floor() as i32;
         }
         horizon_client::spans::time("tick_pregen", || self.tick_pregen());
         // A headless game has nothing to draw sections with: like a server's, they aren't
@@ -244,6 +350,7 @@ impl Game<'_> {
         let (uploads, unloaded) = horizon_client::spans::time("streaming", || {
             self.streaming.complete_commit(&mut self.world, commit)
         });
+        self.flush_cubic_handoff();
         self.streaming.extra.truncate(areas);
         // Its saved stacks are built against this world's item prototypes as the
         // chunk arrives: the worker that decoded it had no item table.
@@ -269,7 +376,35 @@ impl Game<'_> {
             .collect();
         let modified = horizon_client::spans::time("with_entities", || self.with_entities(&dirty));
         self.native_full_chunk_snapshots(&modified);
-        if !modified.is_empty()
+        if self.world.shape.is_cubic() {
+            if let Some(store) = self.streaming.cubic_save_store() {
+                for chunk in &unloaded {
+                    if let Some(col) = &chunk.cubic {
+                        let _ = store.save_column_opacities(&[((chunk.x, chunk.z), &col.opacity)]);
+                        if !col.dirty_cubes.is_empty() {
+                            let entries: Vec<_> = col
+                                .dirty_cubes
+                                .iter()
+                                .filter_map(|&cy| {
+                                    let sec = col.cubes.get(&cy)?;
+                                    let ld = col.light_data.get(&cy);
+                                    Some((
+                                        horizon_cubic::CubePos::new(chunk.x, cy, chunk.z),
+                                        sec.as_ref(),
+                                        ld,
+                                    ))
+                                })
+                                .collect();
+                            if !entries.is_empty()
+                                && let Err(e) = store.save_cubes(entries)
+                            {
+                                log::warn!("Horizon cubic: failed to save unloaded cubes: {e}");
+                            }
+                        }
+                    }
+                }
+            }
+        } else if !modified.is_empty()
             && let Err(e) = horizon_client::spans::time("save_chunks", || {
                 self.save
                     .save_later(&modified, self.pack.assets.registry, world_biomes!(self))
@@ -394,12 +529,18 @@ impl Game<'_> {
                 let chunks = &self.world.chunks;
                 let mut spent = Vec::new();
                 let centre = self.streaming.center;
-                // Section keys count from the world's bottom (`origin`'s min_y + y * 16).
-                let bottom = f64::from(self.world.bottom_y());
-                let cam_y = self
-                    .player
-                    .as_ref()
-                    .map_or(4, |p| ((p.position.y - bottom) / 16.0).floor() as i32);
+                // Section keys count from the world's bottom (`origin`'s min_y + y * 16),
+                // or absolute `cube_y = floor(y / 16)` in 3D Cubic Chunks worlds.
+                let cam_y = if self.world.shape.is_cubic() {
+                    self.player
+                        .as_ref()
+                        .map_or(4, |p| (p.position.y / 16.0).floor() as i32)
+                } else {
+                    let bottom = f64::from(self.world.bottom_y());
+                    self.player
+                        .as_ref()
+                        .map_or(4, |p| ((p.position.y - bottom) / 16.0).floor() as i32)
+                };
                 pending.push_batch_for_chunks(uploads, chunks, (centre, cam_y), &mut spent);
                 let (limit, budget) = if budgeted {
                     (
@@ -440,6 +581,11 @@ impl Game<'_> {
                 self.streaming.free(spent);
             }
             renderer.remove_columns(unloaded.iter().map(|c| (c.x, c.z)));
+            let mut unloaded_sections = self.streaming.take_unloaded_sections();
+            unloaded_sections.extend(client_unloaded_cubic);
+            if !unloaded_sections.is_empty() {
+                renderer.remove_sections(unloaded_sections);
+            }
             // Sections whose mesh the arena refused: meshed again, as an edit's section
             // is, once their retry comes due. The mesh is dropped with the uploads above,
             // so this is the only way back for them.

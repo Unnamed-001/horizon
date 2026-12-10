@@ -529,16 +529,15 @@ impl Game<'_> {
             return;
         };
         let mut found = Vec::new();
-        for (s, section) in chunk.sections.iter().enumerate() {
-            let y0 = self.world.bottom_y() + s as i32 * 16;
+        let mut scan = |y0: i32, section: &horizon_client::chunk::Section| {
             // Without a sculk state in its palette, no block of the section
             // is one: most sections are passed over without reading a block.
             if !section.blocks.maybe_has(|v| self.kind_of_state(v) != 0) {
-                continue;
+                return;
             }
             if section.blocks.uniform().is_some() {
                 // A uniform section of sculk blocks does not exist.
-                continue;
+                return;
             }
             let mut a = [0u32; 4096];
             section.unpack(&mut a);
@@ -552,6 +551,15 @@ impl Game<'_> {
                         *v,
                     ));
                 }
+            }
+        };
+        if let Some(col) = &chunk.cubic {
+            for (&cy, section) in &col.cubes {
+                scan(cy << 4, section);
+            }
+        } else {
+            for (s, section) in chunk.sections.iter().enumerate() {
+                scan(self.world.bottom_y() + s as i32 * 16, section);
             }
         }
         for (x, y, z, state) in found {

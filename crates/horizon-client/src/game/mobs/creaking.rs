@@ -400,11 +400,12 @@ impl Game<'_> {
             }
             let hearts = &self.creaking.hearts;
             let is_heart = |id: u32| hearts.get(id as usize).copied().unwrap_or(false);
-            for (si, section) in chunk.sections.iter().enumerate() {
+            let mut found = Vec::new();
+            let mut scan = |base_y: i32, section: &horizon_client::chunk::Section| {
                 // Only a section whose palette holds a heart state can have
                 // one: the others are skipped without reading their 4,096 blocks.
                 if !section.blocks.maybe_has(is_heart) {
-                    continue;
+                    return;
                 }
                 for i in 0..4096 {
                     let id = section.get(i);
@@ -412,15 +413,22 @@ impl Game<'_> {
                         continue;
                     }
                     let (lx, lz, ly) = ((i & 15) as i32, ((i >> 4) & 15) as i32, (i >> 8) as i32);
-                    let pos = (
-                        key.0 * 16 + lx,
-                        self.world.bottom_y() + si as i32 * 16 + ly,
-                        key.1 * 16 + lz,
-                    );
-                    self.world
-                        .block_entities
-                        .get_or_insert_with(pos, || BlockEntity::CreakingHeart(Box::default()));
+                    found.push((key.0 * 16 + lx, base_y + ly, key.1 * 16 + lz));
                 }
+            };
+            if let Some(col) = &chunk.cubic {
+                for (&cy, section) in &col.cubes {
+                    scan(cy << 4, section);
+                }
+            } else {
+                for (si, section) in chunk.sections.iter().enumerate() {
+                    scan(self.world.bottom_y() + si as i32 * 16, section);
+                }
+            }
+            for pos in found {
+                self.world
+                    .block_entities
+                    .get_or_insert_with(pos, || BlockEntity::CreakingHeart(Box::default()));
             }
         }
     }

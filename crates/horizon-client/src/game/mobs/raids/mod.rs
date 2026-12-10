@@ -235,6 +235,25 @@ impl Game<'_> {
     /// `Heightmap.Types.WORLD_SURFACE`: the first free block above the
     /// highest non-air one.
     pub(super) fn surface_height(&self, x: i32, z: i32) -> i32 {
+        if self.world.shape.is_cubic() {
+            if let Some(chunk) = self.world.chunks.get(&(x >> 4, z >> 4))
+                && let Some(col) = &chunk.cubic
+            {
+                for (&cube_y, section) in col.cubes.iter().rev() {
+                    if section.blocks.uniform() == Some(self.world.air.0) {
+                        continue;
+                    }
+                    let base = cube_y << 4;
+                    if let Some(y) = (base..base + 16)
+                        .rev()
+                        .find(|&y| !self.res.facts().is_air(self.world.block(x, y, z)))
+                    {
+                        return y + 1;
+                    }
+                }
+            }
+            return self.world.bottom_y();
+        }
         let top = if self.dim == Dim::Nether { 127 } else { 319 };
         (self.world.bottom_y()..=top)
             .rev()
